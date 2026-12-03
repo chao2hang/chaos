@@ -97,6 +97,7 @@ jobs:
     needs: package
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -106,6 +107,7 @@ jobs:
         run: |
           mkdir -p release
           find artifacts -type f \( -name 'chaos_*.deb' -o -name 'chaos_*.tar.gz' \) -exec cp -v {} release/ \;
+          cp install.sh release/install.sh
           cd release
           sha256sum chaos_*.deb chaos_*.tar.gz > SHA256SUMS
           ls -la

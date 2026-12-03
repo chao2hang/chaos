@@ -9,6 +9,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Validate installer syntax
+        run: bash -n install.sh
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-go@v5
         with:

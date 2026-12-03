@@ -29,32 +29,28 @@ The default bind is **`0.0.0.0:2030`** (all IPv4 interfaces), so LAN devices can
 
 ## Install (recommended)
 
-Download assets from [Releases](https://github.com/chao2hang/chaos/releases/latest).
-
-### Debian / Ubuntu
+No manual download, extraction, or `dpkg` commands needed. This one-liner detects the architecture and package format, downloads the latest release, verifies its SHA256 checksum, installs it, and starts the service:
 
 ```bash
-# x86_64
-curl -fL -O https://github.com/chao2hang/chaos/releases/download/v0.1.0/chaos_0.1.0_amd64.deb
-sudo dpkg -i chaos_0.1.0_amd64.deb
-# if dependencies fail: sudo apt-get install -f
-
-# aarch64
-# curl -fL -O https://github.com/chao2hang/chaos/releases/download/v0.1.0/chaos_0.1.0_arm64.deb
-# sudo dpkg -i chaos_0.1.0_arm64.deb
-
-sudo systemctl enable --now chaos
+curl -fsSL https://raw.githubusercontent.com/chao2hang/chaos/main/install.sh | sudo bash
 ```
 
-### Arch / CachyOS / non-Debian
-
-`.deb` may fail on `Depends: libc6`. Use the FHS tarball:
+Run it again to upgrade. Debian / Ubuntu use `apt` to install the local `.deb` and resolve dependencies; other Linux distributions use the FHS tarball. To pin a version:
 
 ```bash
-curl -fL -O https://github.com/chao2hang/chaos/releases/download/v0.1.0/chaos_0.1.0_linux_amd64.tar.gz
-sudo tar -xzf chaos_0.1.0_linux_amd64.tar.gz -C /
-sudo systemctl enable --now chaos
+curl -fsSL https://raw.githubusercontent.com/chao2hang/chaos/main/install.sh | sudo bash -s -- --version 0.1.27
 ```
+
+After installation, open **http://127.0.0.1:2030**. Check service status and logs with:
+
+```bash
+sudo systemctl status chaos
+sudo journalctl -u chaos -f
+```
+
+> chaos supports Linux amd64 / arm64 only. The installer requires root, `curl`, `sha256sum`, and `tar`; Debian / Ubuntu also require `apt-get`. Check your firewall before first run: the default bind address `0.0.0.0:2030` exposes the service on every reachable interface. The script is [`install.sh`](install.sh) in the repository root.
+>
+> Manual packages remain available from [Releases](https://github.com/chao2hang/chaos/releases/latest). On Debian / Ubuntu, install a downloaded `.deb` with `sudo apt install ./chaos_VERSION_ARCH.deb` rather than `dpkg -i` so apt can resolve dependencies.
 
 ### Open the console
 

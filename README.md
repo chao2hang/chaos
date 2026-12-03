@@ -29,32 +29,28 @@
 
 ## 安装（推荐）
 
-从 [Releases](https://github.com/chao2hang/chaos/releases/latest) 下载对应架构包。
-
-### Debian / Ubuntu
+无需手动下载、解压或运行 `dpkg`。一条命令会自动识别架构与发行版，下载最新版本、校验 SHA256，并安装启动服务：
 
 ```bash
-# x86_64
-curl -fL -O https://github.com/chao2hang/chaos/releases/download/v0.1.0/chaos_0.1.0_amd64.deb
-sudo dpkg -i chaos_0.1.0_amd64.deb
-# 若依赖提示，可: sudo apt-get install -f
-
-# aarch64
-# curl -fL -O https://github.com/chao2hang/chaos/releases/download/v0.1.0/chaos_0.1.0_arm64.deb
-# sudo dpkg -i chaos_0.1.0_arm64.deb
-
-sudo systemctl enable --now chaos
+curl -fsSL https://raw.githubusercontent.com/chao2hang/chaos/main/install.sh | sudo bash
 ```
 
-### Arch / CachyOS 等（非 Debian 系）
-
-`.deb` 的 `Depends: libc6` 可能无法直接配置，请用 FHS tar：
+重复运行即可升级。默认 Debian / Ubuntu 使用 `apt` 安装本地 `.deb` 并自动处理依赖；其他 Linux 发行版使用 FHS tar 包。支持指定版本：
 
 ```bash
-curl -fL -O https://github.com/chao2hang/chaos/releases/download/v0.1.0/chaos_0.1.0_linux_amd64.tar.gz
-sudo tar -xzf chaos_0.1.0_linux_amd64.tar.gz -C /
-sudo systemctl enable --now chaos
+curl -fsSL https://raw.githubusercontent.com/chao2hang/chaos/main/install.sh | sudo bash -s -- --version 0.1.27
 ```
+
+安装后访问 **http://127.0.0.1:2030**。查看服务状态和日志：
+
+```bash
+sudo systemctl status chaos
+sudo journalctl -u chaos -f
+```
+
+> chaos 仅支持 Linux amd64 / arm64。安装器需要 root 权限，以及 `curl`、`sha256sum`、`tar`；Debian / Ubuntu 还需要 `apt-get`。首次运行前请确认防火墙策略；默认监听 `0.0.0.0:2030`，会向所有可达网卡开放。脚本地址可见仓库根目录 [`install.sh`](install.sh)。
+>
+> 手动安装仍可从 [Releases](https://github.com/chao2hang/chaos/releases/latest) 下载 `.deb` 或 tar 包。Debian / Ubuntu 建议使用 `sudo apt install ./chaos_版本_架构.deb`（不要用 `dpkg -i`，apt 会自动处理依赖）。
 
 ### 打开控制台
 
