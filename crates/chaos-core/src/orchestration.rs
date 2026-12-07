@@ -361,6 +361,79 @@ pub struct CompiledRouting {
     pub fallback: String,
 }
 
+/// Destination networks that must not be sent to a proxy group.
+///
+/// When the fallback points at a proxy group, every destination without a
+/// matching rule leaves through the proxy — including the router's own LAN
+/// address, the panel port and SSH. Applying such a graph from a remote session
+/// cuts the connection that published it, so the hazard is reported in the plan
+/// before publication.
+pub const PRIVATE_DESTINATION_NETWORKS: [([u8; 4], u8); 4] = [
+    ([10, 0, 0, 0], 8),
+    ([172, 16, 0, 0], 12),
+    ([192, 168, 0, 0], 16),
+    ([169, 254, 0, 0], 16),
+];
+
+/// Parse a plain `a.b.c.d/n` IPv4 network.
+fn parse_ipv4_network(text: &str) -> Option<([u8; 4], u8)> {
+    let (addr, prefix) = text.trim().split_once('/')?;
+    let octets: Vec<u8> = addr
+        .split('.')
+        .map(|part| part.trim().parse::<u8>().ok())
+        .collect::<Option<Vec<u8>>>()?;
+    if octets.len() != 4 {
+        return None;
+    }
+    let prefix: u8 = prefix.trim().parse().ok()?;
+    if prefix > 32 {
+        return None;
+    }
+    Some(([octets[0], octets[1], octets[2], octets[3]], prefix))
+}
+
+fn ipv4_to_bits(addr: [u8; 4]) -> u32 {
+    u32::from_be_bytes(addr)
+}
+
+/// Whether `inner` is fully inside `outer` (`10.0.0.0/8` contains `10.1.1.0/24`).
+fn network_contains(outer: ([u8; 4], u8), inner: ([u8; 4], u8)) -> bool {
+    if outer.1 > inner.1 {
+        return false;
+    }
+    let mask = if outer.1 == 0 {
+        0
+    } else {
+        u32::MAX << (32 - outer.1)
+    };
+    (ipv4_to_bits(outer.0) & mask) == (ipv4_to_bits(inner.0) & mask)
+}
+
+/// True when some private destination would leave through `fallback`.
+///
+/// The check is deliberately conservative: it asks whether every private
+/// network has a `-> direct` destination-cidr rule, so a user who really does
+/// want `10.66.0.0/24` to reach a remote site through the proxy keeps that rule
+/// (the broader `10.0.0.0/8 -> direct` rule only has to exist for the other
+/// traffic to stay local).
+pub fn private_destinations_leave_via_fallback(compiled: &CompiledRouting) -> bool {
+    if compiled.fallback.eq_ignore_ascii_case("direct") {
+        return false;
+    }
+    let direct_networks: Vec<([u8; 4], u8)> = compiled
+        .conditions
+        .iter()
+        .filter(|route| route.outbound.eq_ignore_ascii_case("direct"))
+        .filter(|route| route.matcher.kind == RuleMatcherKind::DestinationCidr)
+        .filter_map(|route| parse_ipv4_network(&route.matcher.pattern))
+        .collect();
+    PRIVATE_DESTINATION_NETWORKS.iter().any(|network| {
+        !direct_networks
+            .iter()
+            .any(|net| network_contains(*net, *network))
+    })
+}
+
 /// Traffic facts used to dry-run the compiled routing table.
 ///
 /// Fields are optional; only matchers that can be evaluated from the provided
@@ -2316,5 +2389,65 @@ mod tests {
         assert_eq!(ip_in_cidr("11.0.0.5", "10.0.0.0/8"), Ok(false));
         assert_eq!(ip_in_cidr("1.2.3.4", "1.2.3.4"), Ok(true));
         assert!(ip_in_cidr("not-an-ip", "10.0.0.0/8").is_err());
+    }
+
+    fn cidr_route(pattern: &str, outbound: &str) -> CompiledRoute {
+        CompiledRoute {
+            matcher: RuleMatcher {
+                kind: RuleMatcherKind::DestinationCidr,
+                pattern: pattern.into(),
+                invert: false,
+            },
+            priority: 1,
+            condition: format!("dip({pattern})"),
+            outbound: outbound.into(),
+        }
+    }
+
+    #[test]
+    fn proxy_fallback_without_private_rules_is_reported() {
+        let compiled = CompiledRouting {
+            conditions: vec![cidr_route("10.66.0.0/24", "Proxy")],
+            fallback: "Proxy".into(),
+        };
+        assert!(private_destinations_leave_via_fallback(&compiled));
+    }
+
+    #[test]
+    fn direct_fallback_is_never_a_hazard() {
+        let compiled = CompiledRouting {
+            conditions: vec![cidr_route("10.91.3.0/24", "Proxy")],
+            fallback: "direct".into(),
+        };
+        assert!(!private_destinations_leave_via_fallback(&compiled));
+    }
+
+    #[test]
+    fn private_direct_rules_clear_the_hazard() {
+        let compiled = CompiledRouting {
+            conditions: vec![
+                cidr_route("10.91.3.0/24", "Proxy"),
+                cidr_route("172.16.2.0/24", "Proxy"),
+                cidr_route("10.0.0.0/8", "direct"),
+                cidr_route("172.16.0.0/12", "direct"),
+                cidr_route("192.168.0.0/16", "direct"),
+                cidr_route("169.254.0.0/16", "direct"),
+            ],
+            fallback: "Proxy".into(),
+        };
+        assert!(!private_destinations_leave_via_fallback(&compiled));
+    }
+
+    #[test]
+    fn partially_covered_private_networks_still_warn() {
+        // 10/8 and 192.168/16 are local, but 172.16/12 and 169.254/16 are not.
+        let compiled = CompiledRouting {
+            conditions: vec![
+                cidr_route("10.0.0.0/8", "direct"),
+                cidr_route("192.168.0.0/16", "direct"),
+            ],
+            fallback: "Proxy".into(),
+        };
+        assert!(private_destinations_leave_via_fallback(&compiled));
     }
 }

@@ -336,7 +336,23 @@ async fn plan_document(
     let mut fallback = "direct".to_string();
 
     if let Ok(compiled) = document.compile() {
-        fallback = compiled.fallback;
+        fallback = compiled.fallback.clone();
+        // A fallback that leaves through a proxy group also takes the router's
+        // own management traffic (panel, SSH, DNS over TCP) upstream, which
+        // cuts the session that publishes the graph. Say so before publishing.
+        if chaos_core::orchestration::private_destinations_leave_via_fallback(&compiled) {
+            issues.push(PlanIssue {
+                severity: "warning",
+                code: "fallback_proxies_private_destinations",
+                node_id: None,
+                message: "fallback is a proxy group and no private-network direct rule \
+                          covers 10/8, 172.16/12, 192.168/16 and 169.254/16; traffic to \
+                          the router's own LAN address (panel, SSH) will leave through \
+                          the proxy. Add a destination-cidr rule for each private range \
+                          pointing at direct before publishing."
+                    .into(),
+            });
+        }
     }
     match expand_document_groups(&document, &catalog) {
         Ok(expanded) => {
@@ -420,9 +436,12 @@ async fn plan_document(
         groups,
         publishable: graph_ok && !has_error,
         requires_confirmation: has_degraded
-            || issues
-                .iter()
-                .any(|issue| issue.code == "group_health_unknown"),
+            || issues.iter().any(|issue| {
+                matches!(
+                    issue.code,
+                    "group_health_unknown" | "fallback_proxies_private_destinations"
+                )
+            }),
         issues,
     }))
 }

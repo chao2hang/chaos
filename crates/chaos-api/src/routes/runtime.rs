@@ -399,6 +399,7 @@ async fn update_geoip_data(
         .write_geoip_data(&data)
         .await
         .map_err(|error| ApiError::internal_logged(locale, format!("write geoip data: {error}")))?;
+    reload_after_geo_update(&manager, "geoip").await;
     Ok(Json(geo_data_status(&manager.work_dir, "geoip.dat")))
 }
 
@@ -413,7 +414,32 @@ async fn update_geosite_data(
     manager.write_geosite_data(&data).await.map_err(|error| {
         ApiError::internal_logged(locale, format!("write geosite data: {error}"))
     })?;
+    reload_after_geo_update(&manager, "geosite").await;
     Ok(Json(geo_data_status(&manager.work_dir, "geosite.dat")))
+}
+
+/// Reload dae so a freshly written dataset actually takes effect.
+///
+/// dae reads `geoip.dat`/`geosite.dat` at load time; writing the file alone
+/// leaves the running generation on the old data while the dashboard claims the
+/// datasets are current. A reload failure is logged, never fatal: the dataset
+/// on disk is still the newer one and the next apply picks it up.
+async fn reload_after_geo_update(manager: &DaeManager, dataset: &str) {
+    if !manager.is_running() {
+        return;
+    }
+    match manager.hot_reload().await {
+        Ok(outcome) => tracing::info!(
+            dataset,
+            outcome = ?outcome,
+            "reloaded dae with the updated geo dataset"
+        ),
+        Err(error) => tracing::warn!(
+            dataset,
+            error = %error,
+            "failed to reload dae after geo dataset update; the new data applies on the next reload"
+        ),
+    }
 }
 
 async fn apply_runtime(
@@ -467,6 +493,8 @@ pub(crate) async fn apply_current_config_locked(
         return Err(map_dae_reload_error(locale, &error.to_string()));
     }
     // Prefer zero-downtime hot reload; fall back to cold restart on failure.
+    let log_path = mgr.work_dir.join("dae.log");
+    let log_offset = log_size(&log_path).await;
     let outcome = match mgr.hot_reload().await {
         Ok(outcome) => outcome,
         Err(error) => {
@@ -483,6 +511,29 @@ pub(crate) async fn apply_current_config_locked(
             return Err(map_dae_reload_error(locale, &error.to_string()));
         }
     };
+
+    // `dae reload` exits 0 even when the daemon refuses the staged cutover and
+    // keeps the previous generation running, so confirm the outcome from the
+    // daemon's own log before reporting the config as applied.
+    if matches!(outcome, ReloadOutcome::Hot) {
+        tokio::time::sleep(std::time::Duration::from_millis(RELOAD_LOG_SETTLE_MS)).await;
+        let appended = read_log_since(&log_path, log_offset, RELOAD_LOG_WINDOW_BYTES).await;
+        if let Some(detail) = staged_reload_failure(&appended) {
+            tracing::error!(detail = %detail, "dae refused the staged reload; restoring previous config");
+            if let Some(previous) = previous_config {
+                if let Err(restore_error) = mgr.write_config(&previous).await {
+                    tracing::error!(error = %restore_error, "failed to restore previous dae config");
+                } else if let Err(restore_error) = mgr.reload().await {
+                    tracing::error!(error = %restore_error, "failed to restart dae with restored config");
+                }
+            }
+            return Err(ApiError::coded(
+                axum::http::StatusCode::CONFLICT,
+                "dae_reload_not_applied",
+                locale,
+            ));
+        }
+    }
     let reload_method = match outcome {
         ReloadOutcome::Hot => "hot",
         ReloadOutcome::ColdStart => "cold_start",
@@ -1171,6 +1222,56 @@ async fn read_log_tail(path: &std::path::Path, max_lines: usize) -> Option<Vec<S
         max_lines,
         start > 0,
     ))
+}
+
+/// How long to wait for the daemon to log its reload verdict.
+const RELOAD_LOG_SETTLE_MS: u64 = 250;
+/// Upper bound on the log bytes inspected for a reload verdict.
+const RELOAD_LOG_WINDOW_BYTES: u64 = 256 * 1024;
+
+/// Current size of the dae log, or 0 when it does not exist yet.
+async fn log_size(path: &std::path::Path) -> u64 {
+    tokio::fs::metadata(path)
+        .await
+        .map(|meta| meta.len())
+        .unwrap_or(0)
+}
+
+/// Text appended to `path` after `offset`, capped for runaway logs.
+async fn read_log_since(path: &std::path::Path, offset: u64, max_bytes: u64) -> String {
+    let Ok(mut file) = tokio::fs::File::open(path).await else {
+        return String::new();
+    };
+    if file.seek(SeekFrom::Start(offset)).await.is_err() {
+        return String::new();
+    }
+    let mut buf = Vec::new();
+    let _ = file.take(max_bytes).read_to_end(&mut buf).await;
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// The daemon's reason for refusing a staged reload, if it refused one.
+///
+/// `dae reload <pid>` exits 0 in this case — the daemon logs
+/// "Failed to prepare staged reload; keeping current generation active" and
+/// keeps serving the previous generation — so the log line is the only signal
+/// that the config on disk was never adopted. The newest reload verdict in the
+/// window decides, which keeps a stale failure from poisoning a later success.
+fn staged_reload_failure(appended: &str) -> Option<String> {
+    for line in appended.lines().rev() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("failed to prepare staged reload")
+            || lower.contains("keeping current generation active")
+        {
+            return Some(line.trim().to_string());
+        }
+        if lower.contains("reload: finished")
+            || lower.contains("reload: retiring old control plane")
+        {
+            return None;
+        }
+    }
+    None
 }
 
 /// Identity of the log file, used to notice truncation or replacement.

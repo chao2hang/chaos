@@ -16,7 +16,7 @@ Recommended AI generation contract:
 1. Discover resources first and use their exact IDs.
 2. Keep at least two independently healthy nodes in every proxy group intended for failover.
 3. Validate, plan, and simulate before saving or publishing.
-4. Treat `group_all_members_dead` as a hard failure and `group_no_redundancy` as a deployment warning.
+4. Treat `group_all_members_dead` as a hard failure and `group_no_redundancy` as a deployment warning. If the plan reports `fallback_proxies_private_destinations`, add a `destination_cidr` rule pointing at `direct` for 10/8, 172.16/12, 192.168/16 and 169.254/16 before publishing, or the router's own panel and SSH sessions leave through the proxy.
 5. Never use `PUT` or `publish` as the first call from an agent.
 
 Files:

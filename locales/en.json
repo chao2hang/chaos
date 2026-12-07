@@ -719,6 +719,8 @@
   "error.body_too_large": "Subscription content is too large",
   "error.subscription_fetch_failed": "Failed to fetch the subscription",
   "error.dae_binary_missing": "dae binary not found; set CHAOS_DAE_BIN or run scripts/fetch-dae.sh",
+  "error.dae_reload_not_applied": "dae rejected the new configuration and kept the previous one running; the previous configuration was restored",
+  "error.dns_expression_unsupported": "dae cannot parse this DNS rule: use qname(...), qtype(...) or qclass(...) (the pre-2.x domain(...) matcher is rejected by the daemon)",
   "error.dae_permission_denied": "Permission denied while running dae; capabilities or root may be required",
   "error.dae_start_failed": "dae failed to start; check the configuration and permissions",
   "error.update_check_failed": "Unable to check for updates; GitHub is unreachable",

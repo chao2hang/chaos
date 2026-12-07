@@ -120,6 +120,12 @@ async fn put_dns(
         {
             return Err(ApiError::bad_request("invalid_request", locale));
         }
+        // `dae validate` does not parse the DNS section, so an expression dae
+        // cannot parse only shows up as a staged-reload failure at apply time
+        // (dae keeps the previous generation running). Reject it up front.
+        if !chaos_core::config_render::dns_request_expression_supported(expression) {
+            return Err(ApiError::bad_request("dns_expression_unsupported", locale));
+        }
         rules.push((expression.to_string(), upstream, index as i64, rule.enabled));
     }
     let (saved_ups, saved_rules) =

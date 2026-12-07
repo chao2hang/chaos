@@ -490,6 +490,39 @@ pub fn is_reserved_dae_identifier(s: &str) -> bool {
     )
 }
 
+/// Matcher functions dae accepts inside `dns { routing { request { .. } } }`.
+///
+/// dae renamed the DNS request matcher: older builds spelled it `domain(...)`,
+/// current builds only know `qname(...)` and answer anything else with
+/// `unknown function`. That failure is invisible to `dae validate` — which does
+/// not parse this section — and to the reload exit status, so a graph that uses
+/// the old spelling is reported as published while dae keeps the previous
+/// generation running, i.e. the DNS rules silently never take effect.
+pub const DNS_REQUEST_FUNCTIONS: [&str; 3] = ["qname", "qtype", "qclass"];
+
+/// Leading function name of a DNS request expression (`qname(x)` -> `qname`).
+///
+/// Returns `None` when the expression has no `function(...)` shape at all.
+pub fn dns_request_function(expression: &str) -> Option<&str> {
+    let trimmed = expression.trim();
+    let open = trimmed.find('(')?;
+    let name = trimmed[..open].trim().trim_start_matches('!').trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some(name)
+}
+
+/// Whether dae's DNS request parser accepts this expression.
+pub fn dns_request_expression_supported(expression: &str) -> bool {
+    match dns_request_function(expression) {
+        Some(name) => DNS_REQUEST_FUNCTIONS
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(name)),
+        None => false,
+    }
+}
+
 fn sanitize_ident(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut last_us = false;
@@ -972,5 +1005,30 @@ mod tests {
         };
         let rendered = render_dae_config_with_network(&[], &ConfigPlane::default(), &network);
         assert!(rendered.contains("wan_interface: auto\n"));
+    }
+
+    #[test]
+    fn dns_request_function_reads_leading_name() {
+        assert_eq!(dns_request_function("qname(geosite:cn)"), Some("qname"));
+        assert_eq!(dns_request_function("  QTYPE(A)  "), Some("QTYPE"));
+        assert_eq!(
+            dns_request_function("qname(suffix: example.com)"),
+            Some("qname")
+        );
+        assert_eq!(dns_request_function("plain-text"), None);
+        assert_eq!(dns_request_function("(x)"), None);
+    }
+
+    /// `domain(...)` renders verbatim but dae 2.x rejects it at reload time.
+    #[test]
+    fn dns_request_expression_supported_rejects_legacy_domain_matcher() {
+        assert!(dns_request_expression_supported("qname(geosite:cn)"));
+        assert!(dns_request_expression_supported("qtype(HTTPS)"));
+        assert!(dns_request_expression_supported(
+            "qname(full:example.com) && qtype(A)"
+        ));
+        assert!(!dns_request_expression_supported("domain(geosite:cn)"));
+        assert!(!dns_request_expression_supported("dip(geoip:cn)"));
+        assert!(!dns_request_expression_supported(""));
     }
 }
