@@ -1,0 +1,5 @@
+# Every file in this repository is stored with LF endings, which is what the
+# Linux-only builds (Rust + dae) and the packaging scripts expect. Without this
+# a Windows checkout inherits core.autocrlf and reports the whole tree as
+# modified, hiding real changes in review noise.
+* text=auto eol=lf
