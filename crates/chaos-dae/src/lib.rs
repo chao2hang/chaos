@@ -102,6 +102,159 @@ pub enum ReloadOutcome {
     ColdStart,
     /// Hot reload failed; fell back to kill+restart.
     ColdFallback,
+    /// The daemon read the new config and refused to switch to it, keeping the
+    /// previous generation running. Nothing was restarted: the payload is the
+    /// daemon's own explanation and has to reach the operator verbatim.
+    Rejected(String),
+}
+
+/// Progress file shared by `dae reload` and the daemon (dae >= 2.0).
+///
+/// The CLI signals `SIGUSR1` and then polls this file, which holds one status
+/// byte on the first line followed by the daemon's message. `dae reload` exits
+/// 0 for every terminal state — including a refused config — so this file is
+/// the only daemon-side verdict worth trusting.
+pub const RELOAD_PROGRESS_PATH: &str = "/var/run/dae.progress";
+
+/// State recorded in [`RELOAD_PROGRESS_PATH`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReloadProgress {
+    /// `dae reload` wrote this just before signalling the daemon.
+    Send,
+    /// The daemon accepted the request and is staging the new generation.
+    Processing,
+    /// The daemon switched to the new config.
+    Done,
+    /// The daemon refused the new config and kept the previous generation.
+    Error,
+    /// Another reload was already in progress.
+    Busy,
+}
+
+impl ReloadProgress {
+    /// Codes are `'0' + iota` in dae's `common/consts/reload.go`.
+    fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            b'0' => Some(Self::Send),
+            b'1' => Some(Self::Processing),
+            b'2' => Some(Self::Done),
+            b'3' => Some(Self::Error),
+            b'4' => Some(Self::Busy),
+            _ => None,
+        }
+    }
+
+    fn as_byte(self) -> u8 {
+        match self {
+            Self::Send => b'0',
+            Self::Processing => b'1',
+            Self::Done => b'2',
+            Self::Error => b'3',
+            Self::Busy => b'4',
+        }
+    }
+
+    /// True while a reload is still expected to be running.
+    fn in_flight(self) -> bool {
+        matches!(self, Self::Send | Self::Processing)
+    }
+}
+
+/// Snapshot of [`RELOAD_PROGRESS_PATH`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReloadReport {
+    pub progress: ReloadProgress,
+    /// Daemon-supplied message; empty when the file carried none.
+    pub detail: String,
+}
+
+/// Parse the reload progress file, tolerating a missing or foreign file.
+///
+/// Older dae releases never write it, so `None` means "no opinion" rather than
+/// "reload failed".
+pub fn read_reload_progress(path: &Path) -> Option<ReloadReport> {
+    let raw = std::fs::read(path).ok()?;
+    let (first, rest) = raw.split_first()?;
+    let progress = ReloadProgress::from_byte(*first)?;
+    let detail = String::from_utf8_lossy(rest)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(ReloadReport { progress, detail })
+}
+
+/// An abandoned reload left by a crashed daemon keeps `dae reload` in a
+/// "another reload is in progress" no-op forever. dae's own wait budget is
+/// 60 s, so an in-flight marker older than this is dead weight, not a reload.
+const STALE_RELOAD_AFTER: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// How long to keep polling when `dae reload` returned while the daemon was
+/// still staging. The CLI normally blocks until the verdict, but a caller must
+/// never turn "not finished yet" into "rejected" on its own.
+const RELOAD_PROGRESS_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Reset a stale in-flight marker so the next `dae reload` is not ignored.
+///
+/// Returns the entry that was cleared. Never touches `Done`/`Error`: those are
+/// load-bearing for the CLI's own "may I start a reload" check.
+fn clear_stale_reload_progress(path: &Path) -> Option<ReloadReport> {
+    clear_stale_reload_progress_at(path, SystemTime::now())
+}
+
+fn clear_stale_reload_progress_at(path: &Path, now: SystemTime) -> Option<ReloadReport> {
+    let report = read_reload_progress(path)?;
+    if !(report.progress.in_flight() || report.progress == ReloadProgress::Busy) {
+        return None;
+    }
+    let age = std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| now.duration_since(modified).ok())?;
+    if age < STALE_RELOAD_AFTER {
+        return None;
+    }
+    // `Done` is both what dae writes on success and a state the CLI accepts as
+    // "you may start a new reload".
+    std::fs::write(path, [ReloadProgress::Done.as_byte()]).ok()?;
+    Some(report)
+}
+
+/// Poll the progress file until it reports a terminal state or the budget ends.
+async fn wait_for_terminal_reload(
+    path: &Path,
+    budget: std::time::Duration,
+) -> Option<ReloadReport> {
+    let deadline = std::time::Instant::now() + budget;
+    loop {
+        let report = read_reload_progress(path)?;
+        if !report.progress.in_flight() || std::time::Instant::now() >= deadline {
+            return Some(report);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// Best available explanation for a reload that did not apply.///
+/// Prefers the daemon's own message, then whatever the CLI printed, then a
+/// description of the state we observed.
+fn reload_detail(report: &ReloadReport, stdout: &str, stderr: &str) -> String {
+    if !report.detail.is_empty() {
+        return report.detail.clone();
+    }
+    let printed = if stderr.is_empty() { stdout } else { stderr };
+    if !printed.is_empty() {
+        return printed.to_string();
+    }
+    match report.progress {
+        ReloadProgress::Error => "dae refused the new config without a message".to_string(),
+        ReloadProgress::Busy => "another dae reload is already in progress".to_string(),
+        ReloadProgress::Send | ReloadProgress::Processing => {
+            "dae did not finish the reload in time".to_string()
+        }
+        ReloadProgress::Done => String::new(),
+    }
 }
 
 impl DaeManager {
@@ -301,6 +454,17 @@ impl DaeManager {
         let bin = std::fs::canonicalize(&self.bin)
             .with_context(|| format!("canonicalize dae bin {}", self.bin.display()))?;
 
+        // A crashed daemon can leave an in-flight marker behind; the CLI would
+        // then silently answer "another reload is in progress" and do nothing.
+        let progress_path = Path::new(RELOAD_PROGRESS_PATH);
+        if let Some(stale) = clear_stale_reload_progress(progress_path) {
+            tracing::warn!(
+                progress = ?stale.progress,
+                detail = %stale.detail,
+                "cleared an abandoned dae reload progress entry"
+            );
+        }
+
         // Execute `dae reload <pid>` which handles the SIGUSR1 + progress file protocol.
         let output = tokio::process::Command::new(&bin)
             .arg("reload")
@@ -311,6 +475,49 @@ impl DaeManager {
 
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+
+        // The exit status is not the verdict: the CLI returns 0 after printing
+        // whatever the daemon wrote into the progress file, refusal included.
+        let mut report = read_reload_progress(progress_path);
+        if matches!(
+            report.as_ref().map(|report| report.progress),
+            Some(ReloadProgress::Send | ReloadProgress::Processing)
+        ) {
+            report = wait_for_terminal_reload(progress_path, RELOAD_PROGRESS_GRACE)
+                .await
+                .or(report);
+        }
+        if let Some(report) = report {
+            let detail = reload_detail(&report, &stdout, &stderr);
+            match report.progress {
+                ReloadProgress::Done => {
+                    tracing::info!(pid, "dae hot reload succeeded");
+                    return Ok(ReloadOutcome::Hot);
+                }
+                ReloadProgress::Error => {
+                    tracing::error!(
+                        pid,
+                        detail = %detail,
+                        "dae refused the new config; the previous generation keeps running"
+                    );
+                    return Ok(ReloadOutcome::Rejected(detail));
+                }
+                ReloadProgress::Busy => {
+                    tracing::warn!(pid, detail = %detail, "dae is busy with another reload");
+                    return Ok(ReloadOutcome::Rejected(detail));
+                }
+                ReloadProgress::Send | ReloadProgress::Processing => {
+                    // Either the CLI gave up waiting or the daemon is still
+                    // staging. Restarting now would race the running reload.
+                    tracing::warn!(
+                        pid,
+                        detail = %detail,
+                        "dae reload did not reach a terminal state"
+                    );
+                    return Ok(ReloadOutcome::Rejected(detail));
+                }
+            }
+        }
 
         if output.status.success() {
             tracing::info!(pid, "dae hot reload succeeded");
@@ -849,5 +1056,81 @@ mod tests {
         // Malformed input: no closing paren / nothing after the comm.
         assert_eq!(parse_proc_stat_state("no closing paren"), None);
         assert_eq!(parse_proc_stat_state("123 (dae)"), None);
+    }
+
+    fn progress_file(name: &str, body: &[u8]) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("chaos-dae-reload-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("dae.progress");
+        fs::write(&path, body).expect("write progress file");
+        path
+    }
+
+    #[test]
+    fn reload_progress_decodes_status_and_message() {
+        let path = progress_file("done", b"2\nreload: finished in 120ms");
+        let report = read_reload_progress(&path).expect("progress file parses");
+        assert_eq!(report.progress, ReloadProgress::Done);
+        assert_eq!(report.detail, "reload: finished in 120ms");
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn reload_progress_keeps_multiline_refusal() {
+        // dae reports a refused config as status Error plus its own diagnostic,
+        // and that diagnostic is the only thing that names the bad config line.
+        let path = progress_file(
+            "error",
+            b"3\nfailed to prepare staged reload\nline 12: unknown outbound",
+        );
+        let report = read_reload_progress(&path).expect("progress file parses");
+        assert_eq!(report.progress, ReloadProgress::Error);
+        assert_eq!(
+            report.detail,
+            "failed to prepare staged reload\nline 12: unknown outbound"
+        );
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn reload_progress_ignores_foreign_and_missing_files() {
+        let foreign = progress_file("foreign", b"x\nnot ours");
+        assert_eq!(read_reload_progress(&foreign), None);
+        let missing = foreign.with_file_name("absent.progress");
+        assert_eq!(read_reload_progress(&missing), None);
+        fs::remove_dir_all(foreign.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn stale_reload_progress_is_cleared_only_when_abandoned() {
+        let path = progress_file("stale", b"1\ndae is preparing the new generation");
+        // A live reload must be left alone: clearing it would let a second
+        // reload race the one that is still staging.
+        assert_eq!(
+            clear_stale_reload_progress_at(&path, SystemTime::now()),
+            None
+        );
+        let later = SystemTime::now() + STALE_RELOAD_AFTER * 2;
+        let cleared = clear_stale_reload_progress_at(&path, later).expect("stale marker cleared");
+        assert_eq!(cleared.progress, ReloadProgress::Processing);
+        assert_eq!(
+            read_reload_progress(&path).map(|report| report.progress),
+            Some(ReloadProgress::Done)
+        );
+        fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn terminal_reload_progress_is_never_rewritten() {
+        let path = progress_file("terminal", b"3\nunknown outbound \"boom\"");
+        let later = SystemTime::now() + STALE_RELOAD_AFTER * 2;
+        assert_eq!(clear_stale_reload_progress_at(&path, later), None);
+        assert_eq!(
+            read_reload_progress(&path).map(|report| report.progress),
+            Some(ReloadProgress::Error),
+            "an Error entry must survive so the operator still sees it"
+        );
+        fs::remove_dir_all(path.parent().unwrap()).ok();
     }
 }

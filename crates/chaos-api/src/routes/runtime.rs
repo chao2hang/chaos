@@ -45,6 +45,10 @@ pub struct GeoIpDataStatus {
     pub path: String,
     pub exists: bool,
     pub bytes: u64,
+    /// Set when dae refused to reload after the dataset was written: the file on
+    /// disk is newer than the data the running generation actually uses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reload_warning: Option<String>,
 }
 
 const GEOIP_DATA_URL: &str = "https://github.com/v2fly/geoip/releases/latest/download/geoip.dat";
@@ -257,6 +261,7 @@ fn geo_data_status(work_dir: &std::path::Path, filename: &str) -> GeoIpDataStatu
         path: path.display().to_string(),
         exists: metadata.is_some(),
         bytes: metadata.map(|metadata| metadata.len()).unwrap_or_default(),
+        reload_warning: None,
     }
 }
 
@@ -399,8 +404,12 @@ async fn update_geoip_data(
         .write_geoip_data(&data)
         .await
         .map_err(|error| ApiError::internal_logged(locale, format!("write geoip data: {error}")))?;
-    reload_after_geo_update(&manager, "geoip").await;
-    Ok(Json(geo_data_status(&manager.work_dir, "geoip.dat")))
+    let reload_warning = reload_after_geo_update(&manager, "geoip").await.err();
+    Ok(Json(geo_status_with_reload(
+        &manager,
+        "geoip.dat",
+        reload_warning,
+    )))
 }
 
 async fn update_geosite_data(
@@ -414,32 +423,62 @@ async fn update_geosite_data(
     manager.write_geosite_data(&data).await.map_err(|error| {
         ApiError::internal_logged(locale, format!("write geosite data: {error}"))
     })?;
-    reload_after_geo_update(&manager, "geosite").await;
-    Ok(Json(geo_data_status(&manager.work_dir, "geosite.dat")))
+    let reload_warning = reload_after_geo_update(&manager, "geosite").await.err();
+    Ok(Json(geo_status_with_reload(
+        &manager,
+        "geosite.dat",
+        reload_warning,
+    )))
 }
 
 /// Reload dae so a freshly written dataset actually takes effect.
 ///
 /// dae reads `geoip.dat`/`geosite.dat` at load time; writing the file alone
 /// leaves the running generation on the old data while the dashboard claims the
-/// datasets are current. A reload failure is logged, never fatal: the dataset
-/// on disk is still the newer one and the next apply picks it up.
-async fn reload_after_geo_update(manager: &DaeManager, dataset: &str) {
+/// datasets are current. The dataset on disk is still the newer one, so a
+/// refusal is reported to the caller instead of being fatal.
+async fn reload_after_geo_update(manager: &DaeManager, dataset: &str) -> Result<(), String> {
     if !manager.is_running() {
-        return;
+        return Ok(());
     }
     match manager.hot_reload().await {
-        Ok(outcome) => tracing::info!(
-            dataset,
-            outcome = ?outcome,
-            "reloaded dae with the updated geo dataset"
-        ),
-        Err(error) => tracing::warn!(
-            dataset,
-            error = %error,
-            "failed to reload dae after geo dataset update; the new data applies on the next reload"
-        ),
+        Ok(ReloadOutcome::Rejected(detail)) => {
+            tracing::warn!(
+                dataset,
+                detail = %detail,
+                "dae refused to reload the updated geo dataset; the running generation keeps the old data"
+            );
+            Err(detail)
+        }
+        Ok(outcome) => {
+            tracing::info!(
+                dataset,
+                outcome = ?outcome,
+                "reloaded dae with the updated geo dataset"
+            );
+            Ok(())
+        }
+        Err(error) => {
+            tracing::warn!(
+                dataset,
+                error = %error,
+                "failed to reload dae after geo dataset update; the new data applies on the next reload"
+            );
+            Err(error.to_string())
+        }
     }
+}
+
+/// Attach the reload verdict to a freshly written dataset status.
+fn geo_status_with_reload(
+    manager: &DaeManager,
+    filename: &str,
+    reload_warning: Option<String>,
+) -> GeoIpDataStatus {
+    let mut status = geo_data_status(&manager.work_dir, filename);
+    status.reload_warning =
+        reload_warning.map(|detail| truncate_detail(&redact_runtime_detail(&detail), 800));
+    status
 }
 
 async fn apply_runtime(
@@ -513,31 +552,36 @@ pub(crate) async fn apply_current_config_locked(
     };
 
     // `dae reload` exits 0 even when the daemon refuses the staged cutover and
-    // keeps the previous generation running, so confirm the outcome from the
-    // daemon's own log before reporting the config as applied.
-    if matches!(outcome, ReloadOutcome::Hot) {
-        tokio::time::sleep(std::time::Duration::from_millis(RELOAD_LOG_SETTLE_MS)).await;
-        let appended = read_log_since(&log_path, log_offset, RELOAD_LOG_WINDOW_BYTES).await;
-        if let Some(detail) = staged_reload_failure(&appended) {
-            tracing::error!(detail = %detail, "dae refused the staged reload; restoring previous config");
-            if let Some(previous) = previous_config {
-                if let Err(restore_error) = mgr.write_config(&previous).await {
-                    tracing::error!(error = %restore_error, "failed to restore previous dae config");
-                } else if let Err(restore_error) = mgr.reload().await {
-                    tracing::error!(error = %restore_error, "failed to restart dae with restored config");
-                }
-            }
-            return Err(ApiError::coded(
-                axum::http::StatusCode::CONFLICT,
-                "dae_reload_not_applied",
-                locale,
-            ));
+    // keeps the previous generation running. Since dae 2.0 the daemon publishes
+    // its verdict in a progress file; older releases only say so in the log, so
+    // that check stays as a fallback.
+    let rejection = match &outcome {
+        ReloadOutcome::Rejected(detail) => Some(detail.clone()),
+        ReloadOutcome::Hot => {
+            tokio::time::sleep(std::time::Duration::from_millis(RELOAD_LOG_SETTLE_MS)).await;
+            let appended = read_log_since(&log_path, log_offset, RELOAD_LOG_WINDOW_BYTES).await;
+            staged_reload_failure(&appended)
         }
+        ReloadOutcome::ColdStart | ReloadOutcome::ColdFallback => None,
+    };
+    if let Some(detail) = rejection {
+        tracing::error!(detail = %detail, "dae refused the staged reload; restoring previous config");
+        if let Some(previous) = previous_config {
+            if let Err(restore_error) = mgr.write_config(&previous).await {
+                tracing::error!(error = %restore_error, "failed to restore previous dae config");
+            }
+            // dae never switched generations, so the old config is still live in
+            // the data plane: restarting here would only add an outage. Only the
+            // file on disk needs to match what is actually running.
+        }
+        return Err(dae_reload_not_applied(locale, &detail));
     }
     let reload_method = match outcome {
         ReloadOutcome::Hot => "hot",
         ReloadOutcome::ColdStart => "cold_start",
         ReloadOutcome::ColdFallback => "cold",
+        // Returned above: the daemon kept the previous generation.
+        ReloadOutcome::Rejected(_) => "rejected",
     };
 
     // Verify the new data plane actually forwards traffic. On failure the
@@ -774,6 +818,29 @@ async fn orchestration_needs_republish(state: &AppState) -> Result<bool, ApiErro
             .await?
             .as_deref()
             == Some("true"),
+    )
+}
+
+/// Report that dae read the new config and refused to switch to it.
+///
+/// The daemon's own message is the only actionable part — it names the offending
+/// config line — so it is appended verbatim after the localized summary.
+fn dae_reload_not_applied(locale: Locale, detail: &str) -> ApiError {
+    let detail = truncate_detail(&redact_runtime_detail(detail), 800);
+    if detail.is_empty() {
+        return ApiError::coded(
+            axum::http::StatusCode::CONFLICT,
+            "dae_reload_not_applied",
+            locale,
+        );
+    }
+    ApiError::new(
+        axum::http::StatusCode::CONFLICT,
+        "dae_reload_not_applied",
+        format!(
+            "{}\n{detail}",
+            chaos_i18n::error_message(locale, "dae_reload_not_applied")
+        ),
     )
 }
 
@@ -1111,10 +1178,16 @@ async fn reload_runtime(
         .hot_reload()
         .await
         .map_err(|e| map_dae_reload_error(locale, &e.to_string()))?;
+    if let ReloadOutcome::Rejected(detail) = &outcome {
+        // The daemon is still serving the file that is already on disk, so there
+        // is nothing to roll back — only the refusal to report.
+        return Err(dae_reload_not_applied(locale, detail));
+    }
     let reload_method = match outcome {
         ReloadOutcome::Hot => "hot",
         ReloadOutcome::ColdStart => "cold_start",
         ReloadOutcome::ColdFallback => "cold",
+        ReloadOutcome::Rejected(_) => "rejected",
     };
 
     // Same post-reload verification as apply. There is no previous-config
