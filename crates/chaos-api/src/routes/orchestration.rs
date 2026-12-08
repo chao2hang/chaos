@@ -28,6 +28,11 @@ const MAX_FLOW_SOURCES: usize = 10_000;
 struct PublishResponse {
     document: OrchestrationDocument,
     applied: ApplyResponse,
+    /// Issues the graph still has after the apply succeeded. None of them block
+    /// publication — an error would have aborted it — but they are exactly what
+    /// the operator has to see, or nobody ever learns that the only healthy member
+    /// of a group has no failover.
+    warnings: Vec<PlanIssue>,
 }
 
 #[derive(Debug, Serialize)]
@@ -331,6 +336,61 @@ async fn plan_document(
             .into_iter()
             .map(|result| (result.node_id.clone(), result))
             .collect();
+    let analysis = analyze_document(
+        &document,
+        &catalog,
+        &node_names,
+        &latency,
+        body.allow_degraded_groups,
+    );
+    let graph_ok = validation.valid && validation.dae_compatible;
+    let has_error = analysis
+        .issues
+        .iter()
+        .any(|issue| issue.severity == "error");
+    let has_degraded = analysis
+        .issues
+        .iter()
+        .any(|issue| issue.code == "group_no_redundancy");
+    let requires_confirmation = has_degraded
+        || analysis.issues.iter().any(|issue| {
+            matches!(
+                issue.code,
+                "group_health_unknown" | "fallback_proxies_private_destinations"
+            )
+        });
+    Ok(Json(PlanResponse {
+        document,
+        validation,
+        fallback: analysis.fallback,
+        groups: analysis.groups,
+        issues: analysis.issues,
+        publishable: graph_ok && !has_error,
+        requires_confirmation,
+    }))
+}
+
+/// Everything `plan_document` reports about a graph, computed in one place so
+/// the plan endpoint and the publish endpoint can never disagree.
+#[derive(Debug, Default)]
+struct PlanAnalysis {
+    fallback: String,
+    groups: Vec<GroupPlan>,
+    issues: Vec<PlanIssue>,
+}
+
+/// Issues a document has right now, independent of when it is submitted.
+///
+/// Planning reports them before the fact and publishing reports whatever
+/// survived into its response, so an operator always sees the same verdict for
+/// the same graph.
+fn analyze_document(
+    document: &OrchestrationDocument,
+    catalog: &SourceCatalog,
+    node_names: &HashMap<String, String>,
+    latency: &HashMap<String, chaos_store::LatencyResult>,
+    allow_degraded_groups: bool,
+) -> PlanAnalysis {
     let mut issues = Vec::new();
     let mut groups = Vec::new();
     let mut fallback = "direct".to_string();
@@ -354,7 +414,7 @@ async fn plan_document(
             });
         }
     }
-    match expand_document_groups(&document, &catalog) {
+    match expand_document_groups(document, catalog) {
         Ok(expanded) => {
             for node in document
                 .nodes
@@ -391,7 +451,7 @@ async fn plan_document(
                         node_id: Some(node.id.clone()),
                         message: "all expanded members failed the latest health test".into(),
                     });
-                } else if healthy == 1 && unknown == 0 && !body.allow_degraded_groups {
+                } else if healthy == 1 && unknown == 0 && !allow_degraded_groups {
                     issues.push(PlanIssue {
                         severity: "warning",
                         code: "group_no_redundancy",
@@ -424,26 +484,11 @@ async fn plan_document(
             message: "group source cannot be expanded from current resources".into(),
         }),
     }
-    let graph_ok = validation.valid && validation.dae_compatible;
-    let has_error = issues.iter().any(|issue| issue.severity == "error");
-    let has_degraded = issues
-        .iter()
-        .any(|issue| issue.code == "group_no_redundancy");
-    Ok(Json(PlanResponse {
-        document,
-        validation,
+    PlanAnalysis {
         fallback,
         groups,
-        publishable: graph_ok && !has_error,
-        requires_confirmation: has_degraded
-            || issues.iter().any(|issue| {
-                matches!(
-                    issue.code,
-                    "group_health_unknown" | "fallback_proxies_private_destinations"
-                )
-            }),
         issues,
-    }))
+    }
 }
 
 async fn publish_document(
@@ -460,7 +505,21 @@ async fn publish_document(
     let catalog = SourceCatalog::load(&state).await?;
     let (document, plan) = prepare_publish_plan(document, &catalog)
         .map_err(|error| map_prepare_error(error, locale))?;
-    ensure_publish_health(&state, &plan, locale).await?;
+    let latency: HashMap<String, chaos_store::LatencyResult> =
+        chaos_store::list_latency_results(&state.pool)
+            .await?
+            .into_iter()
+            .map(|result| (result.node_id.clone(), result))
+            .collect();
+    ensure_publish_health(&plan, &latency, locale)?;
+    // Same analysis the plan endpoint shows, so anything the operator chose to
+    // ignore there comes back attached to the publication that ignored it.
+    let warnings: Vec<PlanIssue> =
+        analyze_document(&document, &catalog, &HashMap::new(), &latency, false)
+            .issues
+            .into_iter()
+            .filter(|issue| issue.severity == "warning")
+            .collect();
     let failed_draft = serde_json::to_string(&document)
         .map_err(|error| ApiError::internal_logged(locale, error))?;
     let snapshot = chaos_store::snapshot_orchestration_publication(&state.pool).await?;
@@ -501,7 +560,11 @@ async fn publish_document(
         }
     };
     chaos_store::delete_meta(&state.pool, chaos_store::META_ORCHESTRATION_PENDING).await?;
-    Ok(Json(PublishResponse { document, applied }))
+    Ok(Json(PublishResponse {
+        document,
+        applied,
+        warnings,
+    }))
 }
 
 pub(crate) async fn recover_pending_publication(state: &AppState) -> anyhow::Result<()> {
@@ -603,9 +666,9 @@ fn prepare_publish_plan(
     ))
 }
 
-async fn ensure_publish_health(
-    state: &AppState,
+fn ensure_publish_health(
     plan: &PublishedOrchestrationPlan,
+    results: &HashMap<String, chaos_store::LatencyResult>,
     locale: chaos_i18n::Locale,
 ) -> Result<(), ApiError> {
     let document: OrchestrationDocument = serde_json::from_str(&plan.document)
@@ -629,12 +692,6 @@ async fn ensure_publish_health(
         })
         .map(|node| node.id.clone())
         .collect();
-    let results: HashMap<String, chaos_store::LatencyResult> =
-        chaos_store::list_latency_results(&state.pool)
-            .await?
-            .into_iter()
-            .map(|result| (result.node_id.clone(), result))
-            .collect();
     for group in &plan.groups {
         if !active_group_nodes.contains(&group.node_id) {
             continue;
@@ -1313,6 +1370,99 @@ mod tests {
         let (document, plan) = prepare_publish_plan(normalized, &catalog).unwrap();
         assert_eq!(plan.routing[0].outbound, "Proxy");
         assert!(!document.nodes.iter().any(|n| n.kind == FlowNodeKind::Chain));
+    }
+
+    fn group_document(members: &[&str]) -> OrchestrationDocument {
+        OrchestrationDocument {
+            version: ORCHESTRATION_VERSION,
+            nodes: vec![
+                start_node(),
+                rule_node("example.com"),
+                group_node(
+                    "group",
+                    "Proxy",
+                    members
+                        .iter()
+                        .map(|id| GroupSource::Node {
+                            id: (*id).into(),
+                            weight: 1,
+                        })
+                        .collect(),
+                ),
+                direct_node(),
+                end_node(),
+            ],
+            edges: vec![
+                FlowEdge::new("start-rule", "start", "rule"),
+                FlowEdge::new("rule-group", "rule", "group"),
+                FlowEdge::new("end-direct", "end", "direct"),
+            ],
+            viewport: FlowViewport::default(),
+        }
+    }
+
+    fn latency_of(id: &str) -> (String, chaos_store::LatencyResult) {
+        (
+            id.to_string(),
+            chaos_store::LatencyResult {
+                node_id: id.to_string(),
+                latency_ms: Some(42),
+                alive: 1,
+                tested_at: "2026-12-08T00:00:00Z".into(),
+                message: None,
+            },
+        )
+    }
+
+    fn issue_codes(analysis: &PlanAnalysis) -> Vec<&str> {
+        analysis
+            .issues
+            .iter()
+            .map(|issue| issue.code)
+            .collect::<Vec<_>>()
+    }
+
+    #[test]
+    fn analysis_reports_members_without_health_results() {
+        // One tested member and one never tested: the publication is allowed to
+        // proceed, but the operator has to be told the group has no verified
+        // failover rather than being shown a clean success.
+        let catalog = SourceCatalog {
+            node_ids: ["n1", "n2"].into_iter().map(str::to_string).collect(),
+            ..SourceCatalog::default()
+        };
+        let document = group_document(&["n1", "n2"]);
+        let latency = HashMap::from([latency_of("n1")]);
+
+        let analysis = analyze_document(&document, &catalog, &HashMap::new(), &latency, false);
+
+        assert!(
+            issue_codes(&analysis).contains(&"group_health_unknown"),
+            "{:?}",
+            issue_codes(&analysis)
+        );
+    }
+
+    #[test]
+    fn confirming_a_degraded_group_silences_its_warning() {
+        let catalog = SourceCatalog {
+            node_ids: ["n1"].into_iter().map(str::to_string).collect(),
+            ..SourceCatalog::default()
+        };
+        let document = group_document(&["n1"]);
+        let latency = HashMap::from([latency_of("n1")]);
+
+        let unconfirmed = analyze_document(&document, &catalog, &HashMap::new(), &latency, false);
+        let confirmed = analyze_document(&document, &catalog, &HashMap::new(), &latency, true);
+
+        assert!(issue_codes(&unconfirmed).contains(&"group_no_redundancy"));
+        assert!(!issue_codes(&confirmed).contains(&"group_no_redundancy"));
+        // The confirmation only covers the redundancy warning; a group that is
+        // entirely dead or empty stays an error either way.
+        assert!(!confirmed
+            .issues
+            .iter()
+            .any(|issue| issue.severity == "error"));
     }
 
     #[test]

@@ -37,6 +37,7 @@ import {
 			type OrchestrationEdgeDto,
 			type OrchestrationNodeDto,
 			type OrchestrationNodeGroupData,
+			type OrchestrationPlanIssue,
 			type OrchestrationRuleData,
 			type SubscriptionDto
 		} from '$lib/api';
@@ -89,6 +90,12 @@ import {
 		let canvasSettled = $state(false);
 		let needsRepublish = $state(false);
 		let validationToastSignature = '';
+	/**
+	 * Health/graph warnings the last successful publication came back with.
+	 * Nothing here stopped the apply — that is the point: without this banner the
+	 * operator never hears that their only healthy node has no failover.
+	 */
+	let publishWarnings = $state<OrchestrationPlanIssue[]>([]);
 
 	function currentDocument(): OrchestrationDocument {
 		return sanitizeDocument(flowNodes, flowEdges, viewport);
@@ -553,45 +560,54 @@ function migrateDomains(
 		}
 	}
 
-		async function publishAndApply() {
-			if (!validation.dae_compatible) {
-				toast.error({
-					title: validation.issues
-						.slice(0, 6)
-						.map((issue) => t(`flow.validation.${issue.code}`))
-						.join('\n')
-				});
-				return;
-			}
+	async function publishAndApply() {
+		if (!validation.dae_compatible) {
+			toast.error({
+				title: validation.issues
+					.slice(0, 6)
+					.map((issue) => t(`flow.validation.${issue.code}`))
+					.join('\n')
+			});
+			return;
+		}
 
-			busy = 'publish';
-			try {
-				const result = await publishOrchestration(currentDocument());
-				setDocument(result.document);
+		busy = 'publish';
+		try {
+			const result = await publishOrchestration(currentDocument());
+			setDocument(result.document);
+			savedSnapshot = currentSnapshot();
+			undoStack = [];
+			redoStack = [];
+			groups = (await listGroups()).groups.map((group) => ({
+				...group,
+				members: group.members ?? []
+			}));
+			// A cold apply means dae had to restart, dropping every connection for
+			// a moment; a bare "applied" hides that from whoever just clicked.
+			toast.success({
+				title:
+					result.applied.reload_method === 'hot'
+						? t('flow.applied')
+						: t('flow.appliedWithRestart')
+			});
+			publishWarnings = result.warnings ?? [];
+			needsRepublish = false;
+			syncNeedsRepublishToast(false);
+		} catch (cause) {
+			publishWarnings = [];
+			if (cause instanceof ApiClientError && cause.draftSaved) {
 				savedSnapshot = currentSnapshot();
 				undoStack = [];
 				redoStack = [];
-				groups = (await listGroups()).groups.map((group) => ({
-					...group,
-					members: group.members ?? []
-				}));
-				toast.success({ title: t('flow.applied') });
-				needsRepublish = false;
-				syncNeedsRepublishToast(false);
-			} catch (cause) {
-				if (cause instanceof ApiClientError && cause.draftSaved) {
-					savedSnapshot = currentSnapshot();
-					undoStack = [];
-					redoStack = [];
-					toast.warning({ title: t('flow.draftSavedApplyFailed') });
-				}
-				toast.error({
-					title: cause instanceof ApiClientError ? apiErrorText(cause) : t('flow.saveFailed')
-				});
-			} finally {
-				busy = '';
+				toast.warning({ title: t('flow.draftSavedApplyFailed') });
 			}
+			toast.error({
+				title: cause instanceof ApiClientError ? apiErrorText(cause) : t('flow.saveFailed')
+			});
+		} finally {
+			busy = '';
 		}
+	}
 
 		function onBeforeUnload(event: BeforeUnloadEvent) {
 			if (!dirty || isSessionRedirectPending()) return;
@@ -772,6 +788,27 @@ function migrateDomains(
 						<Button variant="ghost" size="icon" icon={Plus} disabled={!!busy} aria-label={t('flow.addGroup')} title={t('flow.addGroup')} onclick={() => addFromLibrary('node_group')} />
 					</div>
 				</div>
+
+				{#if publishWarnings.length}
+					<div class="publish-warnings" role="status">
+						<div class="publish-warnings-head">
+							<AlertTriangle size={14} strokeWidth={1.8} aria-hidden="true" />
+							<strong>{t('flow.publishWarnings', { count: publishWarnings.length })}</strong>
+							<button
+								type="button"
+								class="publish-warnings-dismiss"
+								onclick={() => (publishWarnings = [])}
+							>
+								{t('flow.dismiss')}
+							</button>
+						</div>
+						<ul>
+							{#each publishWarnings as issue (issue.code + (issue.node_id ?? '') + issue.message)}
+								<li title={issue.message}>{t(`flow.planIssue.${issue.code}`)}</li>
+							{/each}
+						</ul>
+					</div>
+				{/if}
 
 				<div class="canvas-body">
 					<OrchestrationCanvas
@@ -1082,6 +1119,54 @@ onupdaterule={updateRule}
 	.canvas-body {
 		min-width: 0;
 		min-height: 0;
+	}
+
+	.publish-warnings {
+		display: flex;
+		flex-direction: column;
+		gap: 0.35rem;
+		padding: 0.6rem 0.9rem;
+		border-bottom: 1px solid var(--line);
+		background: var(--surface-subtle);
+		font-size: 0.62rem;
+	}
+
+	.publish-warnings-head {
+		display: flex;
+		align-items: center;
+		gap: 0.4rem;
+		color: var(--warn);
+		font-family: var(--font-mono);
+		letter-spacing: 0.08em;
+		text-transform: uppercase;
+	}
+
+	.publish-warnings ul {
+		margin: 0;
+		padding: 0 0 0 1.1rem;
+		display: grid;
+		gap: 0.2rem;
+	}
+
+	.publish-warnings li {
+		color: var(--ink-muted);
+		line-height: 1.5;
+	}
+
+	.publish-warnings-dismiss {
+		margin-left: auto;
+		padding: 0 0.2rem;
+		border: 0;
+		background: none;
+		color: var(--ink-muted);
+		font: inherit;
+		letter-spacing: 0;
+		text-transform: none;
+		cursor: pointer;
+	}
+
+	.publish-warnings-dismiss:hover {
+		color: var(--ink);
 	}
 
 	.canvas-status {

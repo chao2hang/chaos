@@ -520,9 +520,22 @@ export type OrchestrationValidation = {
 	issues: OrchestrationValidationIssue[];
 };
 
+/**
+ * A health or graph problem the server found in a document. Planning returns
+ * these before an apply, publishing returns the ones that survived it.
+ */
+export type OrchestrationPlanIssue = {
+	severity: 'error' | 'warning';
+	code: string;
+	node_id?: string | null;
+	message: string;
+};
+
 export type PublishOrchestrationResponse = {
 	document: OrchestrationDocument;
 	applied: ApplyResponse;
+	/** Health/graph issues the publication still carries; never blocking. */
+	warnings?: OrchestrationPlanIssue[];
 };
 
 export function listNodes() {
