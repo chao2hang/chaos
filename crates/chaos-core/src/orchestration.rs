@@ -2408,7 +2408,7 @@ mod tests {
     }
 
     #[test]
-    fn rules_compile_band_first_then_priority_and_fall_back_to_direct() {
+    fn rules_compile_domain_before_geosite_before_geoip() {
         let document = OrchestrationDocument {
             version: ORCHESTRATION_VERSION,
             nodes: vec![
