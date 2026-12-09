@@ -25,7 +25,7 @@ Options:
 
 Examples:
   curl -fsSL https://raw.githubusercontent.com/chao2hang/chaos/main/install.sh | sudo bash
-  curl -fsSL https://raw.githubusercontent.com/chao2hang/chaos/main/install.sh | sudo bash -s -- --version 0.1.29
+  curl -fsSL https://raw.githubusercontent.com/chao2hang/chaos/main/install.sh | sudo bash -s -- --version 0.1.30
 EOF
 }
 

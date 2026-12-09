@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/chao2hang/chaos/main/install.sh | s
 重复运行即可升级。默认 Debian / Ubuntu 使用 `apt` 安装本地 `.deb` 并自动处理依赖；其他 Linux 发行版使用 FHS tar 包。支持指定版本：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/chao2hang/chaos/main/install.sh | sudo bash -s -- --version 0.1.29
+curl -fsSL https://raw.githubusercontent.com/chao2hang/chaos/main/install.sh | sudo bash -s -- --version 0.1.30
 ```
 
 安装后访问 **http://127.0.0.1:2030**。查看服务状态和日志：

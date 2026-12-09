@@ -38,7 +38,7 @@ curl -fsSL https://raw.githubusercontent.com/chao2hang/chaos/main/install.sh | s
 Run it again to upgrade. Debian / Ubuntu use `apt` to install the local `.deb` and resolve dependencies; other Linux distributions use the FHS tarball. To pin a version:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/chao2hang/chaos/main/install.sh | sudo bash -s -- --version 0.1.29
+curl -fsSL https://raw.githubusercontent.com/chao2hang/chaos/main/install.sh | sudo bash -s -- --version 0.1.30
 ```
 
 After installation, open **http://127.0.0.1:2030**. Check service status and logs with:
