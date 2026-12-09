@@ -48,9 +48,18 @@ import Section from '$lib/components/ui/Section.svelte';
 
 	const matcherKinds: OrchestrationRuleMatcher['kind'][] = [
 		'domain_suffix',
-		'destination_cidr',
+		'domain_full',
+		'domain_keyword',
 		'geosite',
-		'geoip'
+		'geoip',
+		'destination_cidr',
+		'source_cidr',
+		'source_port',
+		'dest_port',
+		'ip_version',
+		'protocol',
+		'process_name',
+		'mac_address'
 	];
 
 	let flowNodes = $state.raw<OrchestrationNodeDto[]>([]);
@@ -102,9 +111,18 @@ import Section from '$lib/components/ui/Section.svelte';
 	function matcherLabel(kind: string): string {
 		const map: Record<string, string> = {
 			domain_suffix: t('flow.matcher.domainSuffix'),
+			domain_full: t('flow.matcher.domainFull'),
+			domain_keyword: t('flow.matcher.domainKeyword'),
 			destination_cidr: t('flow.matcher.destinationCidr'),
+			source_cidr: t('flow.matcher.sourceCidr'),
 			geosite: t('flow.matcher.geosite'),
-			geoip: t('flow.matcher.geoip')
+			geoip: t('flow.matcher.geoip'),
+			source_port: t('flow.matcher.sourcePort'),
+			dest_port: t('flow.matcher.destPort'),
+			ip_version: t('flow.matcher.ipVersion'),
+			protocol: t('flow.matcher.protocol'),
+			process_name: t('flow.matcher.processName'),
+			mac_address: t('flow.matcher.macAddress')
 		};
 		return map[kind] ?? kind;
 	}
@@ -172,7 +190,11 @@ import Section from '$lib/components/ui/Section.svelte';
 	function patchMatcher(id: string, patch: Partial<OrchestrationRuleMatcher>) {
 		const node = flowNodes.find((item) => item.id === id && item.type === 'rule');
 		if (!node || node.type !== 'rule') return;
-		updateRule(id, { matcher: { ...node.data.matcher, ...patch } });
+		updateRule(id, {
+			matchers: node.data.matchers.map((matcher, index) =>
+				index === 0 ? { ...matcher, ...patch } : matcher
+			)
+		});
 	}
 
 	function addRule() {
@@ -188,11 +210,12 @@ import Section from '$lib/components/ui/Section.svelte';
 		const created = createRuleNode(
 			{ x: rule.position.x, y: rule.position.y + 40 },
 			nextPriority(),
-			rule.data.matcher.kind
+			rule.data.matchers[0]?.kind ?? 'domain_suffix'
 		);
 		created.data = {
 			...created.data,
-			matcher: { ...rule.data.matcher },
+			matchers: rule.data.matchers.map((matcher) => ({ ...matcher })),
+			combinator: rule.data.combinator,
 			priority: nextPriority()
 		};
 		flowNodes = [...flowNodes, created];
@@ -292,9 +315,15 @@ function requestRemoveRule(id: string) {
 			{#if rules.length}
 				<div class="rules-editor">
 					{#each rules as rule, index (rule.id)}
+						{@const matcher = rule.data.matchers[0] ?? { kind: 'domain_suffix' as const, pattern: '' }}
 						<article class="rule-card">
 							<header>
 								<span>#{rule.data.priority ?? index + 1}</span>
+								{#if rule.data.matchers.length > 1}
+									<span class="matcher-count">
+										{t('flow.rule.matcherCount', { count: rule.data.matchers.length })}
+									</span>
+								{/if}
 								<div class="rule-card-actions">
 									<Button
 										variant="ghost"
@@ -320,7 +349,7 @@ function requestRemoveRule(id: string) {
 								<Field label={t('flow.rule.matchType')} forId={`rule-kind-${rule.id}`}>
 									<select
 										id={`rule-kind-${rule.id}`}
-										value={rule.data.matcher.kind}
+										value={matcher.kind}
 										disabled={busy}
 										onchange={(event) =>
 											patchMatcher(rule.id, {
@@ -356,17 +385,17 @@ function requestRemoveRule(id: string) {
 											})}
 									/>
 								</Field>
-								{#if rule.data.matcher.kind === 'geosite' || rule.data.matcher.kind === 'geoip'}
+								{#if matcher.kind === 'geosite' || matcher.kind === 'geoip'}
 									<Field
 										label={t('flow.rule.pattern')}
 										forId={`rule-pattern-${rule.id}`}
-										hint={rule.data.matcher.kind === 'geosite'
+										hint={matcher.kind === 'geosite'
 											? t('flow.matcher.geositeHint')
 											: t('flow.matcher.geoipHint')}
 									>
 										<select
 											id={`rule-pattern-${rule.id}`}
-											value={rule.data.matcher.pattern.split(/[\s,]+/)[0] ?? ''}
+											value={matcher.pattern.split(/[\s,]+/)[0] ?? ''}
 											disabled={busy}
 											onchange={(event) =>
 												patchMatcher(rule.id, {
@@ -374,7 +403,7 @@ function requestRemoveRule(id: string) {
 												})}
 										>
 											<option value="">{t('flow.matcher.selectCodes')}</option>
-											{#each rule.data.matcher.kind === 'geosite' ? GEOSITE_OPTIONS : GEOIP_OPTIONS as option}
+											{#each matcher.kind === 'geosite' ? GEOSITE_OPTIONS : GEOIP_OPTIONS as option}
 												<option value={option.code}>
 													{t(option.labelKey) === option.labelKey
 														? option.code
@@ -383,7 +412,7 @@ function requestRemoveRule(id: string) {
 											{/each}
 										</select>
 									</Field>
-								{:else if rule.data.matcher.kind === 'domain_suffix'}
+								{:else if matcher.kind === 'domain_suffix'}
 									<Field
 										label={t('flow.rule.domains')}
 										forId={`rule-pattern-${rule.id}`}
@@ -394,7 +423,7 @@ function requestRemoveRule(id: string) {
 											rows="3"
 											disabled={busy}
 											placeholder={"google.com\nyoutube.com\nfast.com"}
-											value={(rule.data.matcher.pattern || '')
+											value={(matcher.pattern || '')
 												.split(/[\s,;]+/)
 												.filter(Boolean)
 												.join('\n')}
@@ -411,7 +440,7 @@ function requestRemoveRule(id: string) {
 										<input
 											id={`rule-pattern-${rule.id}`}
 											type="text"
-											value={rule.data.matcher.pattern}
+											value={matcher.pattern}
 											disabled={busy}
 											placeholder="192.0.2.0/24"
 											oninput={(event) =>
@@ -436,6 +465,11 @@ function requestRemoveRule(id: string) {
 									</select>
 								</Field>
 							</div>
+							{#if rule.data.matchers.length > 1}
+								<p class="multi-matcher-note">
+									{t('flow.rule.multiMatcherHint', { count: rule.data.matchers.length })}
+								</p>
+							{/if}
 						</article>
 					{/each}
 				</div>
@@ -508,6 +542,19 @@ function requestRemoveRule(id: string) {
 	.rule-card-actions {
 		display: inline-flex;
 		gap: 0.1rem;
+	}
+	.matcher-count {
+		padding: 0.1rem 0.45rem;
+		border: 1px solid var(--line-strong);
+		border-radius: 999px;
+		font-size: 0.62rem;
+	}
+	.multi-matcher-note {
+		margin: 0;
+		padding: 0 var(--space-3) var(--space-3);
+		color: var(--ink-muted);
+		font-size: 0.72rem;
+		line-height: 1.45;
 	}
 	.rule-grid {
 		display: grid;

@@ -394,12 +394,19 @@ export type OrchestrationRuleMatcher = {
 	pattern: string;
 };
 
+/** `any` = OR (one condition must match), `all` = AND (every condition must match). */
+export type OrchestrationRuleCombinator = 'any' | 'all';
+
 export type OrchestrationRuleData = {
-	matcher: OrchestrationRuleMatcher;
+	matchers: OrchestrationRuleMatcher[];
+	combinator: OrchestrationRuleCombinator;
 	priority?: number;
 	/** Render-only information. Removed before persistence. */
 	target_name?: string;
 };
+
+/** A trace step may expose a compound rule's conditions individually. */
+export type OrchestrationRouteMatcherInfo = OrchestrationRuleMatcher & { invert?: boolean };
 
 export type OrchestrationNodeGroupData = {
 	name: string;
@@ -500,7 +507,7 @@ export type OrchestrationEndNodeDto = OrchestrationNodePresentation & {
 	};
 
 	export type OrchestrationDocument = {
-		version: 2 | 3 | 4;
+		version: 2 | 3 | 4 | 5;
 		nodes: OrchestrationNodeDto[];
 		edges: OrchestrationEdgeDto[];
 		viewport: { x: number; y: number; zoom: number };
@@ -717,6 +724,7 @@ export type RouteTraceStep = {
 	priority?: number;
 	matcher_kind?: string;
 	pattern?: string;
+	matchers?: OrchestrationRouteMatcherInfo[];
 	condition?: string;
 	outbound: string;
 	reason: string;
@@ -730,6 +738,7 @@ export type RouteSimulation = {
 	matched_priority?: number;
 	matched_matcher_kind?: string;
 	matched_pattern?: string;
+	matched_matchers?: OrchestrationRouteMatcherInfo[];
 	steps: RouteTraceStep[];
 };
 

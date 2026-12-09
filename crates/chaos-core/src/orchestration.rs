@@ -1,15 +1,18 @@
-//! Persisted orchestration graph (V4), validation, and dae routing compilation.
+//! Persisted orchestration graph (V5), validation, and dae routing compilation.
 
 use std::collections::{HashMap, HashSet};
 
 use serde::ser::SerializeStruct;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::config_render::{dae_identifier, is_reserved_dae_identifier, normalized_dae_identifier};
 
-pub const ORCHESTRATION_VERSION: u32 = 4;
+pub const ORCHESTRATION_VERSION: u32 = 5;
 const MAX_SOURCE_WEIGHT: u32 = 99;
 const MAX_RULE_PRIORITY: u32 = 9_999;
+/// Upper bound on conditions inside one rule node, keeping the compiled
+/// expression and the inspector usable.
+pub const MAX_RULE_MATCHERS: usize = 16;
 const GROUP_POLICIES: [&str; 4] = ["min_moving_avg", "min", "random", "fixed"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -76,10 +79,9 @@ impl Serialize for FlowNodeDataByKind<'_> {
     {
         match self.kind {
             FlowNodeKind::Rule => {
-                let mut data = serializer.serialize_struct("FlowNodeData", 2)?;
-                if let Some(matcher) = &self.data.matcher {
-                    data.serialize_field("matcher", matcher)?;
-                }
+                let mut data = serializer.serialize_struct("FlowNodeData", 3)?;
+                data.serialize_field("matchers", &self.data.matchers)?;
+                data.serialize_field("combinator", &self.data.combinator)?;
                 if let Some(priority) = self.data.priority {
                     data.serialize_field("priority", &priority)?;
                 }
@@ -162,8 +164,17 @@ pub struct FlowNodeData {
     /// Ordered hop list for `chain` nodes (reuses group source shapes).
     #[serde(default)]
     pub hops: Vec<GroupSource>,
+    /// Conditions evaluated together by a `rule` node. `matcher` is the V4
+    /// single-condition shape and is accepted while loading old drafts.
+    #[serde(
+        default,
+        alias = "matcher",
+        deserialize_with = "deserialize_rule_matchers"
+    )]
+    pub matchers: Vec<RuleMatcher>,
+    /// How `matchers` combine: `any` (OR, default) or `all` (AND).
     #[serde(default)]
-    pub matcher: Option<RuleMatcher>,
+    pub combinator: RuleCombinator,
     #[serde(default)]
     pub priority: Option<u32>,
     #[serde(default)]
@@ -179,12 +190,44 @@ impl Default for FlowNodeData {
             policy: default_policy(),
             sources: vec![],
             hops: vec![],
-            matcher: None,
+            matchers: vec![],
+            combinator: RuleCombinator::Any,
             priority: None,
             builtin: None,
             runtime_group_id: None,
         }
     }
+}
+
+/// Accepts either a V4 single `matcher` object or a V5 `matchers` array.
+fn deserialize_rule_matchers<'de, D>(deserializer: D) -> Result<Vec<RuleMatcher>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum MatchersPayload {
+        One(RuleMatcher),
+        Many(Vec<RuleMatcher>),
+    }
+
+    Ok(
+        match Option::<MatchersPayload>::deserialize(deserializer)? {
+            None => Vec::new(),
+            Some(MatchersPayload::One(matcher)) => vec![matcher],
+            Some(MatchersPayload::Many(matchers)) => matchers,
+        },
+    )
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleCombinator {
+    /// Match when any condition matches. Compiles to one dae rule per condition.
+    #[default]
+    Any,
+    /// Match only when every condition matches (`cond1 && cond2`).
+    All,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -347,9 +390,12 @@ pub struct ValidationReport {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CompiledRoute {
-    /// Structured form of the matcher, kept alongside the rendered dae
+    /// Structured form of the conditions, kept alongside the rendered dae
     /// expression so the dry-run tester can report which rule fired.
-    pub matcher: RuleMatcher,
+    pub matchers: Vec<RuleMatcher>,
+    /// `any` routes are expanded to one condition each; `all` routes keep their
+    /// conditions together in a single `&&` expression.
+    pub combinator: RuleCombinator,
     pub priority: u32,
     /// dae-specific expression retained for the Linux renderer.
     pub condition: String,
@@ -424,8 +470,10 @@ pub fn private_destinations_leave_via_fallback(compiled: &CompiledRouting) -> bo
         .conditions
         .iter()
         .filter(|route| route.outbound.eq_ignore_ascii_case("direct"))
-        .filter(|route| route.matcher.kind == RuleMatcherKind::DestinationCidr)
-        .filter_map(|route| parse_ipv4_network(&route.matcher.pattern))
+        .filter(|route| route.combinator == RuleCombinator::Any)
+        .filter_map(|route| route.matchers.first())
+        .filter(|matcher| matcher.kind == RuleMatcherKind::DestinationCidr)
+        .filter_map(|matcher| parse_ipv4_network(&matcher.pattern))
         .collect();
     PRIVATE_DESTINATION_NETWORKS.iter().any(|network| {
         !direct_networks
@@ -460,6 +508,15 @@ pub struct RouteProbe {
     pub dest_port: Option<u16>,
 }
 
+/// One condition inside a trace step, in structured form.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RouteMatcherInfo {
+    pub kind: String,
+    pub pattern: String,
+    #[serde(default)]
+    pub invert: bool,
+}
+
 /// One step of a dry-run walk: either a rule was considered, or the fallback won.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RouteTraceStep {
@@ -474,6 +531,9 @@ pub struct RouteTraceStep {
     pub matcher_kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pattern: Option<String>,
+    /// Structured conditions for this route (`any` routes carry one).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matchers: Vec<RouteMatcherInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub condition: Option<String>,
     pub outbound: String,
@@ -497,6 +557,8 @@ pub struct RouteSimulation {
     pub matched_matcher_kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub matched_pattern: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub matched_matchers: Vec<RouteMatcherInfo>,
     /// Ordered evaluation trace (band → priority order).
     pub steps: Vec<RouteTraceStep>,
 }
@@ -512,8 +574,12 @@ impl CompiledRouting {
                 matched: decision.matched,
                 rule_index: Some(index),
                 priority: Some(route.priority),
-                matcher_kind: Some(matcher_kind_name(route.matcher.kind).into()),
-                pattern: Some(route.matcher.pattern.clone()),
+                matcher_kind: route
+                    .matchers
+                    .first()
+                    .map(|m| matcher_kind_name(m.kind).into()),
+                pattern: compound_pattern_label(route),
+                matchers: route_matcher_info(route),
                 condition: Some(route.condition.clone()),
                 outbound: route.outbound.clone(),
                 reason: decision.reason,
@@ -525,8 +591,12 @@ impl CompiledRouting {
                     matched_rule_index: Some(index),
                     matched_condition: Some(route.condition.clone()),
                     matched_priority: Some(route.priority),
-                    matched_matcher_kind: Some(matcher_kind_name(route.matcher.kind).into()),
-                    matched_pattern: Some(route.matcher.pattern.clone()),
+                    matched_matcher_kind: route
+                        .matchers
+                        .first()
+                        .map(|m| matcher_kind_name(m.kind).into()),
+                    matched_pattern: compound_pattern_label(route),
+                    matched_matchers: route_matcher_info(route),
                     steps,
                 };
             }
@@ -538,6 +608,7 @@ impl CompiledRouting {
             priority: None,
             matcher_kind: None,
             pattern: None,
+            matchers: vec![],
             condition: None,
             outbound: self.fallback.clone(),
             reason: "no_rule_matched".into(),
@@ -550,6 +621,7 @@ impl CompiledRouting {
             matched_priority: None,
             matched_matcher_kind: None,
             matched_pattern: None,
+            matched_matchers: vec![],
             steps,
         }
     }
@@ -578,9 +650,92 @@ fn matcher_kind_name(kind: RuleMatcherKind) -> &'static str {
     }
 }
 
+fn route_matcher_info(route: &CompiledRoute) -> Vec<RouteMatcherInfo> {
+    route
+        .matchers
+        .iter()
+        .map(|matcher| RouteMatcherInfo {
+            kind: matcher_kind_name(matcher.kind).into(),
+            pattern: matcher.pattern.clone(),
+            invert: matcher.invert,
+        })
+        .collect()
+}
+
+/// Legacy singular trace label: first kind / patterns joined for compound rules.
+fn compound_pattern_label(route: &CompiledRoute) -> Option<String> {
+    let patterns: Vec<&str> = route
+        .matchers
+        .iter()
+        .map(|matcher| matcher.pattern.as_str())
+        .collect();
+    if patterns.is_empty() {
+        None
+    } else {
+        Some(patterns.join(" + "))
+    }
+}
+
 fn evaluate_route(route: &CompiledRoute, probe: &RouteProbe) -> MatchDecision {
-    let raw = match_matcher(&route.matcher, probe);
-    if route.matcher.invert {
+    match route.combinator {
+        RuleCombinator::Any => evaluate_any(&route.matchers, probe),
+        RuleCombinator::All => evaluate_all(&route.matchers, probe),
+    }
+}
+
+fn evaluate_any(matchers: &[RuleMatcher], probe: &RouteProbe) -> MatchDecision {
+    let mut first_skip = None;
+    for matcher in matchers {
+        let decision = evaluate_matcher(matcher, probe);
+        if decision.matched {
+            return decision;
+        }
+        if decision.reason.starts_with("skip_") {
+            first_skip.get_or_insert(decision.reason);
+        }
+    }
+    match (matchers.is_empty(), first_skip) {
+        (true, _) => no("empty_pattern"),
+        (false, Some(reason)) => MatchDecision {
+            matched: false,
+            reason,
+        },
+        (false, None) => no("any_condition_miss"),
+    }
+}
+
+fn evaluate_all(matchers: &[RuleMatcher], probe: &RouteProbe) -> MatchDecision {
+    if matchers.is_empty() {
+        return no("empty_pattern");
+    }
+    let mut first_skip = None;
+    for matcher in matchers {
+        let decision = evaluate_matcher(matcher, probe);
+        if decision.matched {
+            continue;
+        }
+        if decision.reason.starts_with("skip_") {
+            first_skip.get_or_insert(decision.reason);
+            continue;
+        }
+        // One definite miss decides the AND regardless of the unknown ones.
+        return MatchDecision {
+            matched: false,
+            reason: format!("all_condition_miss:{}", decision.reason),
+        };
+    }
+    if let Some(reason) = first_skip {
+        return MatchDecision {
+            matched: false,
+            reason,
+        };
+    }
+    yes("all_conditions_match")
+}
+
+fn evaluate_matcher(matcher: &RuleMatcher, probe: &RouteProbe) -> MatchDecision {
+    let raw = match_matcher(matcher, probe);
+    if matcher.invert {
         // Inverted rules only fire when the positive match would have succeeded
         // with the available facts. Missing facts stay skipped (not inverted).
         if raw.reason.starts_with("skip_") {
@@ -810,6 +965,9 @@ impl Default for OrchestrationDocument {
 }
 
 /// Ensure start/end/direct anchors and start→rule / end→terminal edges for v3 documents.
+///
+/// V4 → V5 needs no rewrite: the legacy `matcher` object is accepted directly by
+/// the deserializer and becomes a one-element `matchers` list with `any`.
 pub fn migrate_orchestration_document(
     mut document: OrchestrationDocument,
 ) -> OrchestrationDocument {
@@ -1096,32 +1254,72 @@ pub fn compile_orchestration(
         .collect();
     // domain → geosite → IP/geoip → other, then user priority, then stable id.
     rules.sort_by_key(|node| {
-        let matcher = node.data.matcher.as_ref().expect("validated matcher");
         (
-            matcher.kind.band(),
+            node.data
+                .matchers
+                .iter()
+                .map(|matcher| matcher.kind.band())
+                .min()
+                .unwrap_or(RuleMatcherBand::Other),
             node.data.priority.unwrap_or(u32::MAX),
             node.id.as_str(),
         )
     });
-    let conditions = rules
-        .into_iter()
-        .map(|rule| {
-            let edge = document
-                .edges
-                .iter()
-                .find(|edge| edge.source == rule.id)
-                .expect("validated rule target");
-            let target = nodes[edge.target.as_str()];
-            let matcher = rule.data.matcher.as_ref().expect("validated matcher");
-            let outbound = outbound(target);
-            CompiledRoute {
-                matcher: normalized_matcher(matcher),
-                priority: rule.data.priority.expect("validated priority"),
-                condition: compile_matcher(matcher),
-                outbound,
+    let mut conditions = Vec::new();
+    for rule in rules {
+        let edge = document
+            .edges
+            .iter()
+            .find(|edge| edge.source == rule.id)
+            .expect("validated rule target");
+        let target = nodes[edge.target.as_str()];
+        let priority = rule.data.priority.expect("validated priority");
+        let outbound = outbound(target);
+        let normalized: Vec<RuleMatcher> =
+            rule.data.matchers.iter().map(normalized_matcher).collect();
+        match rule.data.combinator {
+            RuleCombinator::Any => {
+                // dae has no portable multi-target OR inside one expression that
+                // preserves evaluation order, so emit one rule per condition.
+                for matcher in normalized {
+                    conditions.push(CompiledRoute {
+                        condition: compile_matcher(&matcher),
+                        matchers: vec![matcher],
+                        combinator: RuleCombinator::Any,
+                        priority,
+                        outbound: outbound.clone(),
+                    });
+                }
             }
-        })
-        .collect();
+            RuleCombinator::All => {
+                let condition = normalized
+                    .iter()
+                    .map(compile_matcher)
+                    .collect::<Vec<_>>()
+                    .join(" && ");
+                conditions.push(CompiledRoute {
+                    condition,
+                    matchers: normalized,
+                    combinator: RuleCombinator::All,
+                    priority,
+                    outbound,
+                });
+            }
+        }
+    }
+    // OR expansion can emit matchers from different bands for one node; keep the
+    // global band order while preserving matcher order for equal priorities.
+    conditions.sort_by_key(|route| {
+        (
+            route
+                .matchers
+                .iter()
+                .map(|matcher| matcher.kind.band())
+                .min()
+                .unwrap_or(RuleMatcherBand::Other),
+            route.priority,
+        )
+    });
 
     let end = document
         .nodes
@@ -1143,12 +1341,32 @@ pub fn compile_orchestration(
 }
 
 fn validate_rule(node: &FlowNode, outputs: &[&FlowEdge], issues: &mut Vec<ValidationIssue>) {
-    let Some(matcher) = &node.data.matcher else {
+    if node.data.matchers.is_empty() {
         graph(issues, "rule_matcher_required", Some(&node.id), None);
         return;
-    };
+    }
+    if node.data.matchers.len() > MAX_RULE_MATCHERS {
+        graph(issues, "too_many_rule_matchers", Some(&node.id), None);
+    }
+    if node
+        .data
+        .matchers
+        .iter()
+        .any(|matcher| !matcher_is_valid(matcher))
+    {
+        graph(issues, "invalid_rule_pattern", Some(&node.id), None);
+    }
+    if outputs.len() != 1 {
+        graph(issues, "rule_target_required", Some(&node.id), None);
+    }
+    if !matches!(node.data.priority, Some(1..=MAX_RULE_PRIORITY)) {
+        graph(issues, "invalid_rule_priority", Some(&node.id), None);
+    }
+}
+
+fn matcher_is_valid(matcher: &RuleMatcher) -> bool {
     let pattern = matcher.pattern.trim();
-    let valid = match matcher.kind {
+    match matcher.kind {
         RuleMatcherKind::DomainSuffix | RuleMatcherKind::DomainFull => {
             let parts = split_domain_list(pattern);
             !parts.is_empty() && parts.iter().all(|part| valid_domain_suffix(part))
@@ -1170,15 +1388,6 @@ fn validate_rule(node: &FlowNode, outputs: &[&FlowEdge], issues: &mut Vec<Valida
         RuleMatcherKind::ProcessName => valid_process_name(pattern),
         RuleMatcherKind::MacAddress => valid_mac(pattern),
         RuleMatcherKind::Protocol => matches!(pattern.to_ascii_lowercase().as_str(), "tcp" | "udp"),
-    };
-    if !valid {
-        graph(issues, "invalid_rule_pattern", Some(&node.id), None);
-    }
-    if outputs.len() != 1 {
-        graph(issues, "rule_target_required", Some(&node.id), None);
-    }
-    if !matches!(node.data.priority, Some(1..=MAX_RULE_PRIORITY)) {
-        graph(issues, "invalid_rule_priority", Some(&node.id), None);
     }
 }
 
@@ -1225,17 +1434,9 @@ fn validate_unique_rules(document: &OrchestrationDocument, issues: &mut Vec<Vali
                 graph(issues, "duplicate_rule_priority", Some(&node.id), None);
             }
         }
-        if let Some(matcher) = &node.data.matcher {
-            let pattern = match matcher.kind {
-                RuleMatcherKind::DomainSuffix | RuleMatcherKind::DomainFull => {
-                    normalize_domain(&matcher.pattern)
-                }
-                RuleMatcherKind::MacAddress | RuleMatcherKind::Protocol => {
-                    matcher.pattern.trim().to_ascii_lowercase()
-                }
-                _ => matcher.pattern.trim().to_ascii_lowercase(),
-            };
-            if !matchers.insert((matcher.kind, pattern)) {
+        for matcher in &node.data.matchers {
+            let normalized = normalized_matcher(matcher);
+            if !matchers.insert((normalized.kind, normalized.pattern)) {
                 graph(issues, "duplicate_rule_matcher", Some(&node.id), None);
             }
         }
@@ -1593,16 +1794,31 @@ mod tests {
     use super::*;
 
     fn rule(id: &str, kind: RuleMatcherKind, pattern: &str, priority: Option<u32>) -> FlowNode {
+        multi_rule(
+            id,
+            vec![RuleMatcher {
+                kind,
+                pattern: pattern.into(),
+                invert: false,
+            }],
+            RuleCombinator::Any,
+            priority,
+        )
+    }
+
+    fn multi_rule(
+        id: &str,
+        matchers: Vec<RuleMatcher>,
+        combinator: RuleCombinator,
+        priority: Option<u32>,
+    ) -> FlowNode {
         FlowNode {
             id: id.into(),
             kind: FlowNodeKind::Rule,
             position: FlowPosition { x: 0.0, y: 0.0 },
             data: FlowNodeData {
-                matcher: Some(RuleMatcher {
-                    kind,
-                    pattern: pattern.into(),
-                    invert: false,
-                }),
+                matchers,
+                combinator,
                 priority,
                 ..FlowNodeData::default()
             },
@@ -1949,21 +2165,23 @@ mod tests {
                 conditions: vec![
                     // Domain band wins over IP band even with a higher priority number.
                     CompiledRoute {
-                        matcher: RuleMatcher {
+                        matchers: vec![RuleMatcher {
                             kind: RuleMatcherKind::DomainSuffix,
                             pattern: "example.com".into(),
                             invert: false,
-                        },
+                        }],
+                        combinator: RuleCombinator::Any,
                         priority: 2,
                         condition: "domain(suffix: example.com)".into(),
                         outbound: "Proxy".into()
                     },
                     CompiledRoute {
-                        matcher: RuleMatcher {
+                        matchers: vec![RuleMatcher {
                             kind: RuleMatcherKind::DestinationCidr,
                             pattern: "10.0.0.0/8".into(),
                             invert: false,
-                        },
+                        }],
+                        combinator: RuleCombinator::Any,
                         priority: 1,
                         condition: "dip(10.0.0.0/8)".into(),
                         outbound: "direct".into()
@@ -1975,7 +2193,222 @@ mod tests {
     }
 
     #[test]
-    fn rules_compile_domain_before_geosite_before_geoip() {
+    fn any_combinator_expands_each_condition_to_its_own_route() {
+        let document = OrchestrationDocument {
+            version: ORCHESTRATION_VERSION,
+            nodes: vec![
+                start_node(),
+                multi_rule(
+                    "rule-mixed",
+                    vec![
+                        RuleMatcher {
+                            kind: RuleMatcherKind::Geosite,
+                            pattern: "cn".into(),
+                            invert: false,
+                        },
+                        RuleMatcher {
+                            kind: RuleMatcherKind::Geoip,
+                            pattern: "private".into(),
+                            invert: false,
+                        },
+                        RuleMatcher {
+                            kind: RuleMatcherKind::DestinationCidr,
+                            pattern: "100.64.0.0/10".into(),
+                            invert: false,
+                        },
+                    ],
+                    RuleCombinator::Any,
+                    Some(7),
+                ),
+                direct_builtin(),
+                end_node(),
+            ],
+            edges: vec![
+                FlowEdge::new("start-mixed", "start", "rule-mixed"),
+                FlowEdge::new("mixed-direct", "rule-mixed", "direct"),
+                FlowEdge::new("end-direct", "end", "direct"),
+            ],
+            viewport: FlowViewport::default(),
+        };
+        let compiled = document.compile().expect("compile any rule");
+        assert_eq!(compiled.conditions.len(), 3);
+        for route in &compiled.conditions {
+            assert_eq!(route.combinator, RuleCombinator::Any);
+            assert_eq!(route.matchers.len(), 1);
+            assert_eq!(route.priority, 7);
+            assert_eq!(route.outbound, "direct");
+        }
+        let conditions: Vec<&str> = compiled
+            .conditions
+            .iter()
+            .map(|route| route.condition.as_str())
+            .collect();
+        assert_eq!(
+            conditions,
+            vec![
+                "domain(geosite:cn)",
+                "dip(geoip:private)",
+                "dip(100.64.0.0/10)",
+            ]
+        );
+    }
+
+    #[test]
+    fn all_combinator_compiles_one_and_expression_and_simulates_it() {
+        let document = OrchestrationDocument {
+            version: ORCHESTRATION_VERSION,
+            nodes: vec![
+                start_node(),
+                multi_rule(
+                    "rule-service",
+                    vec![
+                        RuleMatcher {
+                            kind: RuleMatcherKind::DomainSuffix,
+                            pattern: "openai.com".into(),
+                            invert: false,
+                        },
+                        RuleMatcher {
+                            kind: RuleMatcherKind::DestPort,
+                            pattern: "443".into(),
+                            invert: false,
+                        },
+                    ],
+                    RuleCombinator::All,
+                    Some(1),
+                ),
+                group(),
+                direct_builtin(),
+                end_node(),
+            ],
+            edges: vec![
+                FlowEdge::new("start-service", "start", "rule-service"),
+                FlowEdge::new("service-group", "rule-service", "group"),
+                FlowEdge::new("end-direct", "end", "direct"),
+            ],
+            viewport: FlowViewport::default(),
+        };
+        let compiled = document.compile().expect("compile all rule");
+        assert_eq!(compiled.conditions.len(), 1);
+        let route = &compiled.conditions[0];
+        assert_eq!(route.combinator, RuleCombinator::All);
+        assert_eq!(route.matchers.len(), 2);
+        assert_eq!(route.condition, "domain(suffix: openai.com) && dport(443)");
+
+        let hit = compiled.simulate(&RouteProbe {
+            domain: Some("api.openai.com".into()),
+            dest_port: Some(443),
+            ..Default::default()
+        });
+        assert!(hit.matched);
+        assert_eq!(hit.outbound, "Proxy");
+        assert_eq!(hit.steps[0].matchers.len(), 2);
+        assert_eq!(hit.matched_matchers.len(), 2);
+        assert_eq!(hit.steps[0].reason, "all_conditions_match");
+
+        // A missing fact keeps the AND undecided (skip), not a false match.
+        let skipped = compiled.simulate(&RouteProbe {
+            domain: Some("api.openai.com".into()),
+            ..Default::default()
+        });
+        assert!(!skipped.matched);
+        assert_eq!(skipped.steps[0].reason, "skip_no_dest_port");
+
+        // A definite condition miss vetoes the AND even if the other holds.
+        let missed = compiled.simulate(&RouteProbe {
+            domain: Some("example.org".into()),
+            dest_port: Some(443),
+            ..Default::default()
+        });
+        assert!(!missed.matched);
+        assert_eq!(
+            missed.steps[0].reason,
+            "all_condition_miss:domain_suffix_miss"
+        );
+    }
+
+    #[test]
+    fn legacy_single_matcher_documents_upgrade_on_deserialize() {
+        let json = r#"{
+            "version": 4,
+            "nodes": [{
+                "id": "rule",
+                "type": "rule",
+                "position": { "x": 0.0, "y": 0.0 },
+                "data": {
+                    "matcher": { "kind": "domain_suffix", "pattern": "example.com" },
+                    "priority": 1
+                }
+            }]
+        }"#;
+        let document: OrchestrationDocument = serde_json::from_str(json).unwrap();
+        assert_eq!(document.nodes[0].data.matchers.len(), 1);
+        assert_eq!(
+            document.nodes[0].data.matchers[0].pattern,
+            "example.com".to_string()
+        );
+        assert_eq!(document.nodes[0].data.combinator, RuleCombinator::Any);
+        let serialized = serde_json::to_string(&document).unwrap();
+        assert!(serialized.contains("\"matchers\":[{"));
+        assert!(serialized.contains("\"combinator\":\"any\""));
+        assert!(!serialized.contains("\"matcher\":{"));
+    }
+
+    #[test]
+    fn rejects_empty_and_oversized_matcher_lists() {
+        let mut empty = OrchestrationDocument::default();
+        empty.nodes.push(rule(
+            "rule-empty",
+            RuleMatcherKind::DomainSuffix,
+            "example.com",
+            Some(1),
+        ));
+        empty
+            .edges
+            .push(FlowEdge::new("start-empty", "start", "rule-empty"));
+        empty
+            .edges
+            .push(FlowEdge::new("empty-direct", "rule-empty", "direct"));
+        let rule = empty
+            .nodes
+            .iter_mut()
+            .find(|node| node.id == "rule-empty")
+            .unwrap();
+        rule.data.matchers.clear();
+        let report = empty.compile().unwrap_err();
+        assert!(report
+            .issues
+            .iter()
+            .any(|issue| issue.code == "rule_matcher_required"));
+
+        let mut oversized = OrchestrationDocument::default();
+        let matchers: Vec<RuleMatcher> = (0..=MAX_RULE_MATCHERS)
+            .map(|index| RuleMatcher {
+                kind: RuleMatcherKind::DomainSuffix,
+                pattern: format!("d{index}.example.com"),
+                invert: false,
+            })
+            .collect();
+        oversized.nodes.push(multi_rule(
+            "rule-many",
+            matchers,
+            RuleCombinator::Any,
+            Some(1),
+        ));
+        oversized
+            .edges
+            .push(FlowEdge::new("start-many", "start", "rule-many"));
+        oversized
+            .edges
+            .push(FlowEdge::new("many-direct", "rule-many", "direct"));
+        let report = oversized.compile().unwrap_err();
+        assert!(report
+            .issues
+            .iter()
+            .any(|issue| issue.code == "too_many_rule_matchers"));
+    }
+
+    #[test]
+    fn rules_compile_band_first_then_priority_and_fall_back_to_direct() {
         let document = OrchestrationDocument {
             version: ORCHESTRATION_VERSION,
             nodes: vec![
@@ -2052,7 +2485,7 @@ mod tests {
             "domain(suffix: google.com, suffix: youtube.com, suffix: fast.com)"
         );
         assert_eq!(
-            compiled.conditions[0].matcher.pattern,
+            compiled.conditions[0].matchers[0].pattern,
             "google.com, youtube.com, fast.com"
         );
         let hit = compiled.simulate(&RouteProbe {
@@ -2166,10 +2599,11 @@ mod tests {
         };
         let value = serde_json::to_value(document).unwrap();
         assert_eq!(value["nodes"][0]["type"], "rule");
-        assert!(value["nodes"][0]["data"].get("matcher").is_some());
+        assert!(value["nodes"][0]["data"].get("matchers").is_some());
+        assert_eq!(value["nodes"][0]["data"]["combinator"], "any");
         assert!(value["nodes"][0]["data"].get("name").is_none());
         assert_eq!(value["nodes"][1]["data"]["name"], "Proxy");
-        assert!(value["nodes"][1]["data"].get("matcher").is_none());
+        assert!(value["nodes"][1]["data"].get("matchers").is_none());
         assert_eq!(value["nodes"][2]["data"]["builtin"], "direct");
         assert!(value["nodes"][2]["data"].get("policy").is_none());
         assert_eq!(value["nodes"][3]["data"], serde_json::json!({}));
@@ -2393,11 +2827,12 @@ mod tests {
 
     fn cidr_route(pattern: &str, outbound: &str) -> CompiledRoute {
         CompiledRoute {
-            matcher: RuleMatcher {
+            matchers: vec![RuleMatcher {
                 kind: RuleMatcherKind::DestinationCidr,
                 pattern: pattern.into(),
                 invert: false,
-            },
+            }],
+            combinator: RuleCombinator::Any,
             priority: 1,
             condition: format!("dip({pattern})"),
             outbound: outbound.into(),

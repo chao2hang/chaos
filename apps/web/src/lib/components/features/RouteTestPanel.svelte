@@ -5,6 +5,7 @@
 		ApiClientError,
 		simulateOrchestration,
 		type OrchestrationDocument,
+		type OrchestrationRouteMatcherInfo,
 		type RouteSimulation
 	} from '$lib/api';
 	import { GEOIP_OPTIONS, GEOSITE_OPTIONS } from '$lib/geoOptions';
@@ -63,11 +64,27 @@
 		if (!kind) return '—';
 		const map: Record<string, string> = {
 			domain_suffix: t('flow.matcher.domainSuffix'),
+			domain_full: t('flow.matcher.domainFull'),
+			domain_keyword: t('flow.matcher.domainKeyword'),
 			destination_cidr: t('flow.matcher.destinationCidr'),
+			source_cidr: t('flow.matcher.sourceCidr'),
 			geosite: t('flow.matcher.geosite'),
-			geoip: t('flow.matcher.geoip')
+			geoip: t('flow.matcher.geoip'),
+			source_port: t('flow.matcher.sourcePort'),
+			dest_port: t('flow.matcher.destPort'),
+			ip_version: t('flow.matcher.ipVersion'),
+			protocol: t('flow.matcher.protocol'),
+			process_name: t('flow.matcher.processName'),
+			mac_address: t('flow.matcher.macAddress')
 		};
 		return map[kind] ?? kind;
+	}
+
+	function matcherSummary(matchers: OrchestrationRouteMatcherInfo[] | undefined): string {
+		if (!matchers?.length) return '';
+		return matchers
+			.map((matcher) => `${matcher.invert ? '!' : ''}${matcherLabel(matcher.kind)} ${matcher.pattern}`)
+			.join(' · ');
 	}
 
 	function close() {
@@ -240,9 +257,13 @@
 						</div>
 						{#if result.matched}
 							<p class="match-detail">
-								{matcherLabel(result.matched_matcher_kind)}
-								{#if result.matched_pattern}
-									<code>{result.matched_pattern}</code>
+								{#if result.matched_matchers?.length}
+									{matcherSummary(result.matched_matchers)}
+								{:else}
+									{matcherLabel(result.matched_matcher_kind)}
+									{#if result.matched_pattern}
+										<code>{result.matched_pattern}</code>
+									{/if}
 								{/if}
 								{#if result.matched_condition}
 									<small>{result.matched_condition}</small>
@@ -257,6 +278,8 @@
 										<strong>
 											{#if step.kind === 'fallback'}
 												{t('flow.test.stepFallback')}
+											{:else if step.matchers?.length}
+												{matcherSummary(step.matchers)}
 											{:else}
 												{matcherLabel(step.matcher_kind)}
 												{#if step.pattern}<code>{step.pattern}</code>{/if}

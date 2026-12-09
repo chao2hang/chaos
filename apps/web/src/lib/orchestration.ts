@@ -9,6 +9,7 @@ import type {
 	OrchestrationNodeDto,
 	OrchestrationNodeGroupData,
 	OrchestrationRuleData,
+	OrchestrationRuleCombinator,
 	OrchestrationRuleMatcher,
 	OrchestrationRuleNodeDto,
 	OrchestrationSource,
@@ -24,6 +25,7 @@ const DEFAULT_VIEWPORT = { x: 0, y: 0, zoom: 0.85 };
 const DEFAULT_GROUP_POLICY = 'min_moving_avg';
 const GROUP_POLICIES = new Set(['min_moving_avg', 'min', 'random', 'fixed']);
 const MAX_RULE_PRIORITY = 9_999;
+export const MAX_RULE_MATCHERS = 16;
 const RESERVED_NAMES = new Set(['direct', 'must_direct', 'block']);
 
 /** Evaluation band: domain → geosite → IP/geoip → other. Lower is earlier. */
@@ -47,12 +49,20 @@ export function ruleMatcherBand(kind: OrchestrationRuleMatcher['kind']): RuleMat
 	}
 }
 
+/** A compound rule starts evaluating in its earliest condition's band. */
+export function ruleMatchersBand(matchers: OrchestrationRuleMatcher[]): RuleMatcherBand {
+	return matchers.reduce<RuleMatcherBand>(
+		(band, matcher) => Math.min(band, ruleMatcherBand(matcher.kind)) as RuleMatcherBand,
+		3
+	);
+}
+
 /** Sort key for routing evaluation: band first, then user priority, then id. */
 export function compareRulesByEvaluationOrder(
-	left: { id: string; data: { matcher: OrchestrationRuleMatcher; priority?: number } },
-	right: { id: string; data: { matcher: OrchestrationRuleMatcher; priority?: number } }
+	left: { id: string; data: { matchers: OrchestrationRuleMatcher[]; priority?: number } },
+	right: { id: string; data: { matchers: OrchestrationRuleMatcher[]; priority?: number } }
 ): number {
-	const bandDelta = ruleMatcherBand(left.data.matcher.kind) - ruleMatcherBand(right.data.matcher.kind);
+	const bandDelta = ruleMatchersBand(left.data.matchers) - ruleMatchersBand(right.data.matchers);
 	if (bandDelta !== 0) return bandDelta;
 	const leftPriority = left.data.priority ?? Number.MAX_SAFE_INTEGER;
 	const rightPriority = right.data.priority ?? Number.MAX_SAFE_INTEGER;
@@ -70,7 +80,7 @@ export type RuleDataPatch = Partial<OrchestrationRuleData>;
 export type GroupDataPatch = Partial<OrchestrationNodeGroupData>;
 export type NodeDataPatch = RuleDataPatch | GroupDataPatch;
 
-export const ORCHESTRATION_VERSION = 4 as const;
+export const ORCHESTRATION_VERSION = 5 as const;
 
 export function uid(prefix: string): string {
 	const suffix = globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`;
@@ -86,7 +96,7 @@ export function createRuleNode(
 		id: uid('rule'),
 		type: 'rule',
 		position,
-		data: { matcher: { kind, pattern: '' }, priority },
+		data: { matchers: [{ kind, pattern: '' }], combinator: 'any', priority },
 		deletable: true,
 		draggable: true,
 		ariaLabel: 'Routing rule'
@@ -176,6 +186,8 @@ export function migrateDocument(document: OrchestrationDocument): OrchestrationD
 		}
 	}
 
+	nodes = nodes.map(normalizeRuleNode);
+
 	if (!nodes.some((node) => node.type === 'start')) nodes.push(createStartNode());
 	if (!nodes.some((node) => node.type === 'end')) nodes.push(createEndNode());
 	if (!nodes.some((node) => node.type === 'builtin' && node.data.builtin === 'direct')) {
@@ -190,6 +202,35 @@ export function migrateDocument(document: OrchestrationDocument): OrchestrationD
 		edges.push({ id: 'end-direct', source: 'end', target: 'direct' });
 	}
 	return sanitizeDocument(nodes, edges, document.viewport);
+}
+
+/** V4 → V5 (and defensive V5) rule data: `matcher` becomes a one-element `matchers` list. */
+function normalizeRuleNode(node: OrchestrationNodeDto): OrchestrationNodeDto {
+	if (node.type !== 'rule') return node;
+	const data = node.data as unknown as {
+		matcher?: OrchestrationRuleMatcher;
+		matchers?: OrchestrationRuleMatcher[];
+		combinator?: OrchestrationRuleCombinator;
+		priority?: number;
+	};
+	const source = data.matchers?.length ? data.matchers : data.matcher ? [data.matcher] : [];
+	const matchers = source
+		.filter(
+			(matcher): matcher is OrchestrationRuleMatcher =>
+				Boolean(matcher) && typeof matcher.kind === 'string'
+		)
+		.map((matcher) => ({
+			kind: matcher.kind,
+			pattern: typeof matcher.pattern === 'string' ? matcher.pattern : ''
+		}));
+	return {
+		...node,
+		data: {
+			matchers,
+			combinator: data.combinator === 'all' ? 'all' : 'any',
+			...(validPriority(data.priority) ? { priority: data.priority } : {})
+		}
+	} as OrchestrationRuleNodeDto;
 }
 
 export function addRuleWithStart(
@@ -234,10 +275,11 @@ function sanitizeNode(node: OrchestrationNodeDto): OrchestrationNodeDto {
 			return {
 				...base,
 				data: {
-					matcher: {
-						kind: node.data.matcher.kind,
-						pattern: normalizeMatcherPattern(node.data.matcher.kind, node.data.matcher.pattern)
-					},
+					matchers: (node.data.matchers ?? []).map((matcher) => ({
+						kind: matcher.kind,
+						pattern: normalizeMatcherPattern(matcher.kind, matcher.pattern)
+					})),
+					combinator: node.data.combinator === 'all' ? 'all' : 'any',
 					...(validPriority(node.data.priority) ? { priority: Math.floor(node.data.priority!) } : {})
 				}
 			} as OrchestrationRuleNodeDto;
@@ -577,7 +619,10 @@ export function autoLayout(document: OrchestrationDocument): OrchestrationDocume
 			const outputs = outgoing.get(node.id) ?? [];
 			const inputs = incoming.get(node.id) ?? [];
 			if (node.type === 'rule') {
-				if (!matcherValid(node.data.matcher)) graph('invalid_rule_pattern', node.id);
+				const matchers = node.data.matchers ?? [];
+				if (matchers.length === 0) graph('rule_matcher_required', node.id);
+				if (matchers.length > MAX_RULE_MATCHERS) graph('too_many_rule_matchers', node.id);
+				if (matchers.some((matcher) => !matcherValid(matcher))) graph('invalid_rule_pattern', node.id);
 				if (outputs.length !== 1) graph('rule_target_required', node.id);
 				const startIns = inputs.filter((edge) => edge.source === 'start');
 				if (startIns.length !== 1) graph('rule_start_required', node.id);
@@ -586,12 +631,14 @@ export function autoLayout(document: OrchestrationDocument): OrchestrationDocume
 					graph('duplicate_rule_priority', node.id);
 				}
 				if (node.data.priority !== undefined) rulePriorities.add(node.data.priority);
-				const matcherKey = `${node.data.matcher.kind}:${normalizeMatcherPattern(
-					node.data.matcher.kind,
-					node.data.matcher.pattern
-				).toLowerCase()}`;
-				if (ruleMatchers.has(matcherKey)) graph('duplicate_rule_matcher', node.id);
-				ruleMatchers.add(matcherKey);
+				for (const matcher of matchers) {
+					const matcherKey = `${matcher.kind}:${normalizeMatcherPattern(
+						matcher.kind,
+						matcher.pattern
+					).toLowerCase()}`;
+					if (ruleMatchers.has(matcherKey)) graph('duplicate_rule_matcher', node.id);
+					ruleMatchers.add(matcherKey);
+				}
 			}
 			if (node.type === 'node_group') {
 				if (outputs.length) graph('group_terminal_required', node.id);
@@ -895,12 +942,17 @@ function clampWeight(value: number): number {
 }
 
 export function nodeDisplayName(node: OrchestrationNodeDto): string {
-		if (node.type === 'rule') return node.data.matcher.pattern || 'Untitled rule';
-		if (node.type === 'node_group') return node.data.name || 'Unnamed node group';
-			if (node.type === 'start') return 'START';
-		if (node.type === 'end') return 'END';
-		return 'DIRECT';
+	if (node.type === 'rule') {
+		const patterns = node.data.matchers
+			.map((matcher) => matcher.pattern.trim())
+			.filter(Boolean);
+		return patterns.length ? patterns.join(node.data.combinator === 'all' ? ' + ' : ' / ') : 'Untitled rule';
 	}
+	if (node.type === 'node_group') return node.data.name || 'Unnamed node group';
+	if (node.type === 'start') return 'START';
+	if (node.type === 'end') return 'END';
+	return 'DIRECT';
+}
 
 	export function nodeKindLabel(kind: OrchestrationNodeDto['type']): string {
 		if (kind === 'node_group') return 'NODE GROUP';

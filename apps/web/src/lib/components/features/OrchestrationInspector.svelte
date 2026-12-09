@@ -6,6 +6,7 @@ import { AlertTriangle, Link2, LockKeyhole, Plus, Trash2, X } from '@lucide/svel
 			OrchestrationEdgeDto,
 			OrchestrationNodeDto,
 			OrchestrationNodeGroupData,
+			OrchestrationRuleCombinator,
 			OrchestrationRuleData,
 			OrchestrationRuleMatcher,
 			OrchestrationSource,
@@ -20,6 +21,7 @@ import { AlertTriangle, Link2, LockKeyhole, Plus, Trash2, X } from '@lucide/svel
 			serializeGeoCodes
 		} from '$lib/geoOptions';
 		import {
+			MAX_RULE_MATCHERS,
 			compareRulesByEvaluationOrder,
 			parseDomainList,
 			serializeDomainList
@@ -194,45 +196,98 @@ const incomingRules = $derived.by(() => {
 
 function nodeName(item: OrchestrationNodeDto): string {
 			if (item.type === 'rule') {
-				const pattern = item.data.matcher.pattern || t('flow.rule.untitled');
+				const matchers = item.data.matchers ?? [];
+				const first = matchers[0];
+				if (!first) return t('flow.rule.untitled');
+				const pattern = first.pattern || t('flow.rule.untitled');
+				let base = pattern;
 				if (
-					item.data.matcher.kind === 'domain_suffix' ||
-					item.data.matcher.kind === 'domain_full' ||
-					item.data.matcher.kind === 'domain_keyword'
+					first.kind === 'domain_suffix' ||
+					first.kind === 'domain_full' ||
+					first.kind === 'domain_keyword'
 				) {
 					const parts = parseDomainList(pattern);
-					if (parts.length > 1) return `${parts[0]} +${parts.length - 1}`;
-					return parts[0] || pattern;
+					base = parts.length > 1 ? `${parts[0]} +${parts.length - 1}` : parts[0] || pattern;
 				}
-				return pattern;
+				return matchers.length > 1 ? `${base} +${matchers.length - 1}` : base;
 			}
 			if (item.type === 'node_group') return item.data.name || t('flow.node.unnamedGroup');
 			return 'DIRECT';
 		}
 
-		function patchMatcher(patch: Partial<OrchestrationRuleMatcher>) {
-			if (node?.type !== 'rule') return;
-			onupdaterule(node.id, { matcher: { ...node.data.matcher, ...patch } });
+		const matcherKinds: OrchestrationRuleMatcher['kind'][] = [
+			'domain_suffix',
+			'domain_full',
+			'domain_keyword',
+			'geosite',
+			'geoip',
+			'destination_cidr',
+			'source_cidr',
+			'source_port',
+			'dest_port',
+			'ip_version',
+			'protocol',
+			'process_name',
+			'mac_address'
+		];
+
+		function matcherKindLabel(kind: OrchestrationRuleMatcher['kind']): string {
+			const keys: Record<OrchestrationRuleMatcher['kind'], string> = {
+				domain_suffix: 'flow.matcher.domainSuffix',
+				domain_full: 'flow.matcher.domainFull',
+				domain_keyword: 'flow.matcher.domainKeyword',
+				geosite: 'flow.matcher.geosite',
+				geoip: 'flow.matcher.geoip',
+				destination_cidr: 'flow.matcher.destinationCidr',
+				source_cidr: 'flow.matcher.sourceCidr',
+				source_port: 'flow.matcher.sourcePort',
+				dest_port: 'flow.matcher.destPort',
+				ip_version: 'flow.matcher.ipVersion',
+				protocol: 'flow.matcher.protocol',
+				process_name: 'flow.matcher.processName',
+				mac_address: 'flow.matcher.macAddress'
+			};
+			return t(keys[kind]);
 		}
 
-		const isDomainMatcher = $derived(
-			node?.type === 'rule' &&
-				(node.data.matcher.kind === 'domain_suffix' ||
-					node.data.matcher.kind === 'domain_full' ||
-					node.data.matcher.kind === 'domain_keyword')
-		);
+		function isDomainKind(kind: OrchestrationRuleMatcher['kind']): boolean {
+			return kind === 'domain_suffix' || kind === 'domain_full' || kind === 'domain_keyword';
+		}
 
-		const selectedGeoCodes = $derived(
-			node?.type === 'rule' && (node.data.matcher.kind === 'geoip' || node.data.matcher.kind === 'geosite')
-				? parseGeoCodes(node.data.matcher.pattern)
-				: []
-		);
+		function updateMatchers(next: OrchestrationRuleMatcher[]) {
+			if (node?.type !== 'rule') return;
+			onupdaterule(node.id, {
+				matchers: next.slice(0, MAX_RULE_MATCHERS),
+				combinator: next.length > 1 ? node.data.combinator : 'any'
+			});
+		}
 
-		const geoSelectOptions = $derived.by(() => {
-			const catalog =
-				node?.type === 'rule' && node.data.matcher.kind === 'geosite'
-					? GEOSITE_OPTIONS
-					: GEOIP_OPTIONS;
+		function patchMatcher(index: number, patch: Partial<OrchestrationRuleMatcher>) {
+			if (node?.type !== 'rule') return;
+			updateMatchers(
+				node.data.matchers.map((matcher, current) =>
+					current === index ? { ...matcher, ...patch } : matcher
+				)
+			);
+		}
+
+		function addMatcher(kind: OrchestrationRuleMatcher['kind'] = 'domain_suffix') {
+			if (node?.type !== 'rule' || node.data.matchers.length >= MAX_RULE_MATCHERS) return;
+			updateMatchers([...node.data.matchers, { kind, pattern: '' }]);
+		}
+
+		function removeMatcher(index: number) {
+			if (node?.type !== 'rule' || node.data.matchers.length <= 1) return;
+			updateMatchers(node.data.matchers.filter((_, current) => current !== index));
+		}
+
+		function setCombinator(next: OrchestrationRuleCombinator) {
+			if (node?.type !== 'rule') return;
+			onupdaterule(node.id, { combinator: next });
+		}
+
+		function geoSelectOptions(kind: OrchestrationRuleMatcher['kind'], pattern: string) {
+			const catalog = kind === 'geosite' ? GEOSITE_OPTIONS : GEOIP_OPTIONS;
 			const base = catalog.map((option) => {
 				const translated = t(option.labelKey);
 				return {
@@ -242,7 +297,7 @@ function nodeName(item: OrchestrationNodeDto): string {
 				};
 			});
 			// Preserve unknown custom codes so old drafts remain editable.
-			for (const code of selectedGeoCodes) {
+			for (const code of parseGeoCodes(pattern)) {
 				if (!base.some((option) => option.value === code)) {
 					base.push({
 						value: code,
@@ -252,11 +307,10 @@ function nodeName(item: OrchestrationNodeDto): string {
 				}
 			}
 			return base;
-		});
+		}
 
-		function setGeoCodes(next: string[]) {
-			if (node?.type !== 'rule') return;
-			patchMatcher({ pattern: serializeGeoCodes(next) });
+		function setGeoCodes(index: number, next: string[]) {
+			patchMatcher(index, { pattern: serializeGeoCodes(next) });
 		}
 
 const domainRuleOptions = $derived(
@@ -264,9 +318,10 @@ const domainRuleOptions = $derived(
 					(item): item is Extract<OrchestrationNodeDto, { type: 'rule' }> =>
 						item.type === 'rule' &&
 						item.id !== node?.id &&
-						(item.data.matcher.kind === 'domain_suffix' ||
-							item.data.matcher.kind === 'domain_full' ||
-							item.data.matcher.kind === 'domain_keyword')
+						item.data.matchers.some(
+							(matcher) =>
+								matcher.kind === 'domain_suffix' || matcher.kind === 'domain_full'
+						)
 				)
 			);
 
@@ -282,14 +337,15 @@ const domainRuleOptions = $derived(
 
 			// Keep multi-row domain editor in sync when switching rules / external pattern updates.
 			$effect(() => {
-				if (node?.type !== 'rule' || !isDomainMatcher) {
+				const first = node?.type === 'rule' ? node.data.matchers[0] : undefined;
+				if (!node || node.type !== 'rule' || !first || !isDomainKind(first.kind)) {
 					domainEditorRuleId = null;
 					return;
 				}
-				const pattern = node.data.matcher.pattern;
-				const ruleId = node.id;
-				if (domainEditorRuleId !== ruleId) {
-					domainEditorRuleId = ruleId;
+				const pattern = first.pattern;
+				const signature = `${node.id}:${first.kind}:${node.data.matchers.length}`;
+				if (domainEditorRuleId !== signature) {
+					domainEditorRuleId = signature;
 					const parts = parseDomainList(pattern);
 domainDrafts = parts.length ? parts : [''];
 						selectedDomains = [];
@@ -308,9 +364,10 @@ domainDrafts = parts.length ? parts : [''];
 			});
 
 		function commitDomainDrafts(next: string[]) {
-			if (node?.type !== 'rule' || !isDomainMatcher) return;
+			const first = node?.type === 'rule' ? node.data.matchers[0] : undefined;
+			if (!node || node.type !== 'rule' || !first || !isDomainKind(first.kind)) return;
 			domainDrafts = next.length ? next : [''];
-			patchMatcher({ pattern: serializeDomainList(domainDrafts) });
+			patchMatcher(0, { pattern: serializeDomainList(domainDrafts) });
 			const kept = new Set(parseDomainList(domainDrafts.join(',')));
 			selectedDomains = selectedDomains.filter((d) => kept.has(d));
 		}
@@ -501,90 +558,109 @@ function openMigrateDialog() {
 
 	{#if node?.type === 'rule'}
 		<section class="inspector-section">
-			<Field label={t('flow.rule.matchType')} forId="flow-rule-kind">
-				<select
-					id="flow-rule-kind"
-					value={node.data.matcher.kind}
-					disabled={busy}
-					onchange={(event) =>
-						patchMatcher({ kind: (event.currentTarget as HTMLSelectElement).value as OrchestrationRuleMatcher['kind'] })}
-				>
-					<option value="domain_suffix">{t('flow.matcher.domainSuffix')}</option>
-					<option value="destination_cidr">{t('flow.matcher.destinationCidr')}</option>
-					<option value="geosite">{t('flow.matcher.geosite')}</option>
-					<option value="geoip">{t('flow.matcher.geoip')}</option>
-				</select>
-			</Field>
-{#if node.data.matcher.kind === 'geosite' || node.data.matcher.kind === 'geoip'}
-						<Field
-							label={t('flow.rule.pattern')}
-							forId="flow-rule-geo-select"
-							hint={node.data.matcher.kind === 'geosite'
-								? t('flow.matcher.geositeHint')
-								: t('flow.matcher.geoipHint')}
-						>
-							<MultiSelect
-								id="flow-rule-geo-select"
-								label={t('flow.rule.pattern')}
-								values={selectedGeoCodes}
-								options={geoSelectOptions}
-								placeholder={t('flow.matcher.selectCodes')}
-								searchPlaceholder={t('flow.matcher.searchCodes')}
-								emptyLabel={t('common.noSearchResults')}
+			<div class="matcher-list">
+				{#each node.data.matchers as matcher, index (index)}
+					<div class="matcher-card">
+						<div class="matcher-card__head">
+							<span>{t('flow.rule.matcherNumber', { count: index + 1 })}</span>
+							<button
+								type="button"
+								class="matcher-remove"
+								disabled={busy || node.data.matchers.length <= 1}
+								aria-label={t('flow.rule.removeMatcher')}
+								title={t('flow.rule.removeMatcher')}
+								onclick={() => removeMatcher(index)}
+							>
+								<X size={14} strokeWidth={1.8} aria-hidden="true" />
+							</button>
+						</div>
+						<Field label={t('flow.rule.matchType')} forId={`flow-rule-kind-${index}`}>
+							<select
+								id={`flow-rule-kind-${index}`}
+								value={matcher.kind}
 								disabled={busy}
-								onChange={setGeoCodes}
-							/>
-						</Field>
-					{:else if isDomainMatcher}
-						<div class="domain-list-field">
-							<div class="section-title">
-								<strong>{t('flow.rule.domains')}</strong>
-								<span>{parseDomainList(domainDrafts.join(',')).length}</span>
-							</div>
-							<p class="domain-hint">{t('flow.rule.domainsHint')}</p>
-							<div class="domain-rows" role="list">
-								{#each domainDrafts as row, index (index)}
-									{@const normalized = parseDomainList(row)[0] ?? ''}
-									<div class="domain-row" role="listitem">
-										<label class="domain-row__check">
-											<input
-												type="checkbox"
-												disabled={busy || !normalized}
-												checked={normalized !== '' && selectedDomains.includes(normalized)}
-												aria-label={t('flow.rule.selectDomain')}
-												onchange={(event) =>
-													toggleDomainSelected(
-														row,
-														(event.currentTarget as HTMLInputElement).checked
-													)}
-											/>
-										</label>
-										<input
-											class="domain-row__input"
-											id={index === 0 ? 'flow-rule-pattern' : `flow-rule-domain-${index}`}
-											type="text"
-											value={row}
-											disabled={busy}
-											placeholder="example.com"
-											spellcheck="false"
-											autocomplete="off"
-											oninput={(event) =>
-												setDomainRow(index, (event.currentTarget as HTMLInputElement).value)}
-										/>
-										<button
-											class="domain-row__remove"
-											type="button"
-											disabled={busy || domainDrafts.length <= 1}
-											aria-label={t('flow.rule.removeDomain')}
-											title={t('flow.rule.removeDomain')}
-											onclick={() => removeDomainRow(index)}
-										>
-											<X size={14} strokeWidth={1.8} aria-hidden="true" />
-										</button>
-									</div>
+								onchange={(event) =>
+									patchMatcher(index, {
+										kind: (event.currentTarget as HTMLSelectElement)
+											.value as OrchestrationRuleMatcher['kind'],
+										pattern: ''
+									})}
+							>
+								{#each matcherKinds as kind}
+									<option value={kind}>{matcherKindLabel(kind)}</option>
 								{/each}
-							</div>
-<div class="domain-actions">
+							</select>
+						</Field>
+						{#if matcher.kind === 'geosite' || matcher.kind === 'geoip'}
+							<Field
+								label={t('flow.rule.pattern')}
+								forId={`flow-rule-geo-select-${index}`}
+								hint={matcher.kind === 'geosite'
+									? t('flow.matcher.geositeHint')
+									: t('flow.matcher.geoipHint')}
+							>
+								<MultiSelect
+									id={`flow-rule-geo-select-${index}`}
+									label={t('flow.rule.pattern')}
+									values={parseGeoCodes(matcher.pattern)}
+									options={geoSelectOptions(matcher.kind, matcher.pattern)}
+									placeholder={t('flow.matcher.selectCodes')}
+									searchPlaceholder={t('flow.matcher.searchCodes')}
+									emptyLabel={t('common.noSearchResults')}
+									disabled={busy}
+									onChange={(next) => setGeoCodes(index, next)}
+								/>
+							</Field>
+						{:else if index === 0 && isDomainKind(matcher.kind)}
+							<div class="domain-list-field">
+								<div class="section-title">
+									<strong>{t('flow.rule.domains')}</strong>
+									<span>{parseDomainList(domainDrafts.join(',')).length}</span>
+								</div>
+								<p class="domain-hint">{t('flow.rule.domainsHint')}</p>
+								<div class="domain-rows" role="list">
+									{#each domainDrafts as row, rowIndex (rowIndex)}
+										{@const normalized = parseDomainList(row)[0] ?? ''}
+										<div class="domain-row" role="listitem">
+											<label class="domain-row__check">
+												<input
+													type="checkbox"
+													disabled={busy || !normalized}
+													checked={normalized !== '' && selectedDomains.includes(normalized)}
+													aria-label={t('flow.rule.selectDomain')}
+													onchange={(event) =>
+														toggleDomainSelected(
+															row,
+															(event.currentTarget as HTMLInputElement).checked
+														)}
+												/>
+											</label>
+											<input
+												class="domain-row__input"
+												id={rowIndex === 0 ? 'flow-rule-pattern' : `flow-rule-domain-${rowIndex}`}
+												type="text"
+												value={row}
+												disabled={busy}
+												placeholder="example.com"
+												spellcheck="false"
+												autocomplete="off"
+												oninput={(event) =>
+													setDomainRow(rowIndex, (event.currentTarget as HTMLInputElement).value)}
+											/>
+											<button
+												class="domain-row__remove"
+												type="button"
+												disabled={busy || domainDrafts.length <= 1}
+												aria-label={t('flow.rule.removeDomain')}
+												title={t('flow.rule.removeDomain')}
+												onclick={() => removeDomainRow(rowIndex)}
+											>
+												<X size={14} strokeWidth={1.8} aria-hidden="true" />
+											</button>
+										</div>
+									{/each}
+								</div>
+								<div class="domain-actions">
 									<div class="domain-actions__row">
 										<Button
 											variant="ghost"
@@ -629,41 +705,92 @@ function openMigrateDialog() {
 										</Button>
 									{/if}
 								</div>
-								</div>
-					{:else}
-						<Field label={t('flow.rule.pattern')} forId="flow-rule-pattern">
-							<input
-								id="flow-rule-pattern"
-								type="text"
-								value={node.data.matcher.pattern}
-								disabled={busy}
-								placeholder="192.0.2.0/24"
-								oninput={(event) =>
-									patchMatcher({ pattern: (event.currentTarget as HTMLInputElement).value })}
-							/>
-						</Field>
-					{/if}
-<Field
-					label={t('flow.rule.priority')}
-					forId="flow-rule-priority"
-					hint={t('flow.rule.priorityHint')}
+							</div>
+						{:else if isDomainKind(matcher.kind)}
+							<Field
+								label={t('flow.rule.domains')}
+								forId={`flow-rule-pattern-${index}`}
+								hint={t('flow.rule.domainsHint')}
+							>
+								<textarea
+									id={`flow-rule-pattern-${index}`}
+									rows="3"
+									disabled={busy}
+									value={parseDomainList(matcher.pattern).join('\n')}
+									oninput={(event) =>
+										patchMatcher(index, {
+											pattern: serializeDomainList(
+												parseDomainList((event.currentTarget as HTMLTextAreaElement).value)
+											)
+										})}
+								></textarea>
+							</Field>
+						{:else}
+							<Field label={t('flow.rule.pattern')} forId={`flow-rule-pattern-${index}`}>
+								<input
+									id={`flow-rule-pattern-${index}`}
+									type="text"
+									value={matcher.pattern}
+									disabled={busy}
+									placeholder="192.0.2.0/24"
+									oninput={(event) =>
+										patchMatcher(index, {
+											pattern: (event.currentTarget as HTMLInputElement).value
+										})}
+								/>
+							</Field>
+						{/if}
+					</div>
+				{/each}
+			</div>
+			<Button
+				variant="ghost"
+				size="sm"
+				icon={Plus}
+				disabled={busy || node.data.matchers.length >= MAX_RULE_MATCHERS}
+				onclick={() => addMatcher()}
+			>
+				{t('flow.rule.addMatcher')}
+			</Button>
+			{#if node.data.matchers.length > 1}
+				<Field
+					label={t('flow.rule.combinator')}
+					forId="flow-rule-combinator"
+					hint={t('flow.rule.combinatorHint')}
 				>
-					<input
-						id="flow-rule-priority"
-						type="number"
-						min="1"
-						max="9999"
-						value={node.data.priority ?? 1}
+					<select
+						id="flow-rule-combinator"
+						value={node.data.combinator}
 						disabled={busy}
 						onchange={(event) =>
-							onupdaterule(node.id, {
-								priority: Math.min(
-									9999,
-									Math.max(1, Math.floor(Number((event.currentTarget as HTMLInputElement).value) || 1))
-								)
-							})}
-					/>
+							setCombinator((event.currentTarget as HTMLSelectElement).value as OrchestrationRuleCombinator)}
+					>
+						<option value="any">{t('flow.rule.anyOf')}</option>
+						<option value="all">{t('flow.rule.allOf')}</option>
+					</select>
 				</Field>
+			{/if}
+			<Field
+				label={t('flow.rule.priority')}
+				forId="flow-rule-priority"
+				hint={t('flow.rule.priorityHint')}
+			>
+				<input
+					id="flow-rule-priority"
+					type="number"
+					min="1"
+					max="9999"
+					value={node.data.priority ?? 1}
+					disabled={busy}
+					onchange={(event) =>
+						onupdaterule(node.id, {
+							priority: Math.min(
+								9999,
+								Math.max(1, Math.floor(Number((event.currentTarget as HTMLInputElement).value) || 1))
+							)
+						})}
+				/>
+			</Field>
 			<Field label={t('flow.rule.target')} forId="flow-rule-target">
 				<select
 					id="flow-rule-target"
@@ -914,6 +1041,39 @@ function openMigrateDialog() {
 	.panel-header strong { overflow: hidden; max-width: 13rem; margin-top: .12rem; font-size: .8rem; text-overflow: ellipsis; white-space: nowrap; }
 	.inspector-section, .issue-list { padding: var(--space-4); border-bottom: 1px solid var(--line); }
 	.inspector-section { display: flex; flex-direction: column; gap: var(--space-4); }
+	.matcher-list { display: flex; flex-direction: column; gap: var(--space-3); }
+	.matcher-card {
+		display: flex;
+		flex-direction: column;
+		gap: var(--space-3);
+		padding: var(--space-3);
+		border: 1px solid var(--line);
+		border-radius: var(--radius-md);
+		background: var(--surface-subtle);
+	}
+	.matcher-card__head {
+		display: flex;
+		align-items: center;
+		justify-content: space-between;
+		color: var(--ink-muted);
+		font-family: var(--font-mono);
+		font-size: .65rem;
+		font-weight: 700;
+	}
+	.matcher-remove {
+		display: inline-flex;
+		align-items: center;
+		justify-content: center;
+		width: 1.5rem;
+		height: 1.5rem;
+		padding: 0;
+		border: 0;
+		background: transparent;
+		color: var(--ink-muted);
+		cursor: pointer;
+	}
+	.matcher-remove:hover:not(:disabled) { color: var(--danger, #d9534f); }
+	.matcher-remove:disabled { opacity: .35; cursor: not-allowed; }
 	.domain-list-field {
 		display: flex;
 		flex-direction: column;

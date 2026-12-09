@@ -46,9 +46,12 @@ import {
 			autoLayout,
 			createGroupNode,
 			createRuleNode,
+			MAX_RULE_MATCHERS,
 			decorateDocument,
 			ORCHESTRATION_VERSION,
+			parseDomainList,
 			sanitizeDocument,
+			serializeDomainList,
 			setEndTarget,
 			setRuleTarget,
 			snapshotDocument,
@@ -351,6 +354,56 @@ function updateRule(id: string, patch: Partial<OrchestrationRuleData>) {
 			}, `rule:${id}:${key}`);
 		}
 
+function isListDomainKind(kind: string): boolean {
+	return kind === 'domain_suffix' || kind === 'domain_full';
+}
+
+function mergeDomainMatcher(
+	matchers: OrchestrationRuleData['matchers'],
+	domains: string[]
+): OrchestrationRuleData['matchers'] {
+	const index = matchers.findIndex((matcher) => isListDomainKind(matcher.kind));
+	if (index < 0) {
+		if (matchers.length >= MAX_RULE_MATCHERS) return matchers;
+		return [...matchers, { kind: 'domain_suffix', pattern: domains.join(', ') }];
+	}
+	return matchers.map((matcher, current) => {
+		if (current !== index) return matcher;
+		const existing = parseDomainList(matcher.pattern);
+		const seen = new Set(existing);
+		const merged = [...existing];
+		for (const domain of domains) {
+			if (!seen.has(domain)) {
+				seen.add(domain);
+				merged.push(domain);
+			}
+		}
+		return { ...matcher, pattern: serializeDomainList(merged) };
+	});
+}
+
+function stripDomainMatcher(
+	matchers: OrchestrationRuleData['matchers'],
+	domains: string[]
+): OrchestrationRuleData['matchers'] {
+	const next: OrchestrationRuleData['matchers'] = matchers
+		.map((matcher) =>
+			isListDomainKind(matcher.kind)
+				? {
+						...matcher,
+						pattern: serializeDomainList(
+							parseDomainList(matcher.pattern).filter((domain) => !domains.includes(domain))
+						)
+					}
+				: matcher
+		)
+		.filter(
+			(matcher) =>
+				!(isListDomainKind(matcher.kind) && matcher.pattern === '' && matchers.length > 1)
+		);
+	return next.length ? next : [{ kind: 'domain_suffix', pattern: '' }];
+}
+
 function migrateDomains(
 			fromRuleId: string,
 			toRuleId: string | null,
@@ -387,10 +440,12 @@ function migrateDomains(
 					);
 					created.data = {
 						...created.data,
-						matcher: {
-							kind: 'domain_suffix',
-							pattern: moving.join(', ')
-						}
+						matchers: [
+							{
+								kind: 'domain_suffix',
+								pattern: moving.join(', ')
+							}
+						]
 					};
 					createdId = created.id;
 					targetId = created.id;
@@ -408,43 +463,21 @@ function migrateDomains(
 				nextNodes = nextNodes.map((node) => {
 					if (node.type !== 'rule') return node;
 					if (node.id === fromRuleId) {
-						const remaining = (node.data.matcher.pattern || '')
-							.split(/[\s,;]+/)
-							.map((d) => d.trim().toLowerCase().replace(/^\.+|\.+$/g, ''))
-							.filter((d) => d && !moving.includes(d));
 						return {
 							...node,
 							data: {
 								...node.data,
-								matcher: {
-									...node.data.matcher,
-									pattern: remaining.join(', ')
-								}
+								matchers: stripDomainMatcher(node.data.matchers, moving)
 							}
 						};
 					}
 					if (node.id === targetRuleId && toRuleId) {
 						// Existing target: append. New rule already has the domains.
-						const existing = (node.data.matcher.pattern || '')
-							.split(/[\s,;]+/)
-							.map((d) => d.trim().toLowerCase().replace(/^\.+|\.+$/g, ''))
-							.filter(Boolean);
-						const seen = new Set(existing);
-						const merged = [...existing];
-						for (const domain of moving) {
-							if (!seen.has(domain)) {
-								seen.add(domain);
-								merged.push(domain);
-							}
-						}
 						return {
 							...node,
 							data: {
 								...node.data,
-								matcher: {
-									...node.data.matcher,
-									pattern: merged.join(', ')
-								}
+								matchers: mergeDomainMatcher(node.data.matchers, moving)
 							}
 						};
 					}

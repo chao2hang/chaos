@@ -8,7 +8,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chaos_core::orchestration::{
     FlowNode, FlowNodeKind, GroupSource, OrchestrationDocument, RouteProbe, RouteSimulation,
-    ValidationReport, ORCHESTRATION_VERSION,
+    ValidationReport, MAX_RULE_MATCHERS, ORCHESTRATION_VERSION,
 };
 use chaos_store::{PublishedGroup, PublishedOrchestrationPlan, PublishedRoutingRule};
 use serde::{Deserialize, Serialize};
@@ -990,11 +990,12 @@ fn check_document_limits(
         node.id.len() > 128
             || node.data.name.len() > 256
             || node.data.policy.len() > 64
+            || node.data.matchers.len() > MAX_RULE_MATCHERS
             || node
                 .data
-                .matcher
-                .as_ref()
-                .is_some_and(|matcher| matcher.pattern.len() > 4_096)
+                .matchers
+                .iter()
+                .any(|matcher| matcher.pattern.len() > 4_096)
             || node
                 .data
                 .runtime_group_id
@@ -1241,11 +1242,11 @@ mod tests {
             kind: FlowNodeKind::Rule,
             position: FlowPosition { x: 0.0, y: 0.0 },
             data: FlowNodeData {
-                matcher: Some(RuleMatcher {
+                matchers: vec![RuleMatcher {
                     kind: RuleMatcherKind::DomainSuffix,
                     pattern: target_pattern.into(),
                     invert: false,
-                }),
+                }],
                 priority: Some(1),
                 ..FlowNodeData::default()
             },
