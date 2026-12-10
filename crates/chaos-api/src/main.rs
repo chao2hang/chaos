@@ -22,6 +22,8 @@ use axum::http::{Request, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
 use tower::ServiceExt;
+use tower_http::compression::predicate::{NotForContentType, Predicate, SizeAbove};
+use tower_http::compression::CompressionLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
@@ -150,6 +152,18 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    // The SvelteKit bundle is 620 KB of JS split over ~50 chunks and every page
+    // navigates to a fresh set; without this, a cold load ships ~280 KB of
+    // uncompressed JavaScript on a LAN-only box and far more over the tunnel.
+    // Skip already-compressed archives (backup download is application/gzip) and
+    // image/SSE/gRPC responses, which gain nothing or break.
+    let compressible = SizeAbove::new(1024)
+        .and(NotForContentType::GRPC)
+        .and(NotForContentType::IMAGES)
+        .and(NotForContentType::SSE)
+        .and(NotForContentType::const_new("application/gzip"));
+    app = app.layer(CompressionLayer::new().compress_when(compressible));
+
     // Spawn background subscription auto-refresh task.
     spawn_subscription_refresh_task(state);
 
@@ -168,6 +182,31 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
     Ok(())
+}
+
+/// Cache policy for one packaged asset.
+///
+/// `/_app/immutable/*` filenames carry a content hash, so they can never change
+/// under the same URL — cache them forever. HTML references those hashes, so it
+/// must revalidate, otherwise a deploy leaves browsers holding markup that
+/// points at chunks the new build no longer ships. Everything else (favicon,
+/// robots.txt) gets a short TTL.
+fn static_cache_policy(path: &str) -> &'static str {
+    if path.starts_with("/_app/immutable/") {
+        "public, max-age=31536000, immutable"
+    } else if path.ends_with(".html") || path == "/" {
+        "no-cache"
+    } else {
+        "public, max-age=300"
+    }
+}
+
+fn with_static_cache(path: &str, mut response: Response) -> Response {
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static(static_cache_policy(path)),
+    );
+    response
 }
 
 /// Serve packaged SvelteKit static assets.
@@ -203,7 +242,8 @@ async fn serve_web_ui(web_dir: PathBuf, req: Request<Body>) -> Response {
                 .await
                 .unwrap_or_else(|never| match never {});
             if res.status() != StatusCode::NOT_FOUND {
-                return res.into_response();
+                let served = format!("{path}.html");
+                return with_static_cache(&served, res.into_response());
             }
         }
     }
@@ -215,7 +255,7 @@ async fn serve_web_ui(web_dir: PathBuf, req: Request<Body>) -> Response {
         .await
         .unwrap_or_else(|never| match never {});
     if res.status() != StatusCode::NOT_FOUND {
-        return res.into_response();
+        return with_static_cache(&path, res.into_response());
     }
 
     // Hashed build assets are immutable and must never resolve to the HTML
@@ -235,7 +275,7 @@ async fn serve_web_ui(web_dir: PathBuf, req: Request<Body>) -> Response {
             .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
             .await
             .unwrap_or_else(|never| match never {});
-        return res.into_response();
+        return with_static_cache("/", res.into_response());
     }
 
     StatusCode::NOT_FOUND.into_response()
@@ -379,6 +419,39 @@ mod tests {
         let (status, _, body) = get(&dir, "/dashboard").await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("board"));
+    }
+
+    #[tokio::test]
+    async fn hashed_assets_are_immutable_and_markup_revalidates() {
+        // Without this a browser keeps a cached HTML shell pointing at the
+        // previous build's chunk hashes and every page load after a deploy dies
+        // on a module that no longer exists.
+        let dir = web_dir("cache-headers");
+        let req = Request::builder()
+            .uri("/_app/immutable/chunks/live.js")
+            .body(Body::empty())
+            .unwrap();
+        let res = serve_web_ui(dir.clone(), req).await;
+        assert_eq!(
+            res.headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .unwrap(),
+            "public, max-age=31536000, immutable"
+        );
+
+        let (status, _, _) = get(&dir, "/dashboard").await;
+        assert_eq!(status, StatusCode::OK);
+        let req = Request::builder()
+            .uri("/dashboard")
+            .body(Body::empty())
+            .unwrap();
+        let res = serve_web_ui(dir, req).await;
+        assert_eq!(
+            res.headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .unwrap(),
+            "no-cache"
+        );
     }
 
     #[tokio::test]
