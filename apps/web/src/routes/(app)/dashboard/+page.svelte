@@ -325,7 +325,9 @@ async function onReload() {
 			<div class="status-card__facts">
 				<div>
 					<span>{t('dashboard.field.configExists')}</span>
-					<strong>{runtime ? String(runtime.config_exists) : t('common.unknown')}</strong>
+					<!-- Rendering the boolean printed "true", which reads as a stray
+					     value rather than the state of the config file. -->
+					<strong>{runtime ? (runtime.config_exists ? t('common.ready') : t('common.missing')) : t('common.unknown')}</strong>
 				</div>
 				<div>
 					<span>{t('dashboard.field.dataPlane')}</span>

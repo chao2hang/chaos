@@ -791,7 +791,7 @@ function openMigrateDialog() {
 						})}
 				/>
 			</Field>
-			<Field label={t('flow.rule.target')} forId="flow-rule-target">
+			<Field label={t('flow.rule.target')} forId="flow-rule-target" hint={t('flow.rule.targetHint')}>
 				<select
 					id="flow-rule-target"
 					value={selectedTargetId}
