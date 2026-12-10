@@ -307,7 +307,19 @@ impl DocumentPayload {
         // Envelope form wins when present; otherwise the payload must at least
         // carry the graph so an accidental `{}` cannot pass as a document.
         let doc_value = match map.get("document") {
-            Some(inner) => inner.clone(),
+            // The envelope form carries the same hazard as the bare form: an
+            // empty inner object has no graph, and normalizing it publishes the
+            // start/end/direct skeleton over a working config. Check the inner
+            // value, not just the presence of the key.
+            Some(inner) => match inner.as_object() {
+                Some(inner_map)
+                    if inner_map.contains_key("nodes") || inner_map.contains_key("edges") =>
+                {
+                    inner.clone()
+                }
+                Some(_) => return Err(ApiError::bad_request("empty_document", locale)),
+                None => return Err(ApiError::bad_request("invalid_document", locale)),
+            },
             None if map.contains_key("nodes") || map.contains_key("edges") => value,
             None => return Err(ApiError::bad_request("empty_document", locale)),
         };
@@ -1846,6 +1858,11 @@ mod tests {
             "{}",
             r#"{"version":5}"#,
             r#"{"allow_degraded_groups":true}"#,
+            // The envelope form must be judged by its inner value: `{"document":{}}`
+            // deserializes into an all-default document, which normalization then
+            // fills with the skeleton and publishes "everything goes direct".
+            r#"{"document":{}}"#,
+            r#"{"document":{"version":5}}"#,
         ] {
             let payload: DocumentPayload = serde_json::from_str(empty).unwrap();
             let err = payload.into_document(Locale::En).unwrap_err();
@@ -1853,11 +1870,14 @@ mod tests {
         }
 
         // Non-object payloads are invalid, not empty.
-        let payload: DocumentPayload = serde_json::from_str("[]").unwrap();
-        assert_eq!(
-            payload.into_document(Locale::En).unwrap_err().code,
-            "invalid_document"
-        );
+        for malformed in ["[]", r#"{"document":[]}"#] {
+            let payload: DocumentPayload = serde_json::from_str(malformed).unwrap();
+            assert_eq!(
+                payload.into_document(Locale::En).unwrap_err().code,
+                "invalid_document",
+                "body {malformed} must be invalid"
+            );
+        }
     }
 
     /// Both envelopes must produce the same document, so a caller that guessed
