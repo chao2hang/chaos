@@ -8,7 +8,9 @@
 		deleteSubscription,
 		setSubscriptionRefresh,
 		ApiClientError,
-		type SubscriptionDto
+		type SubscriptionDto,
+		type NodeDto,
+		type ImportWarning
 	} from '$lib/api';
 	import { apiErrorText, i18n, t } from '$lib/i18n.svelte';
 	import Button from '$lib/components/ui/Button.svelte';
@@ -47,6 +49,30 @@
 		}
 	}
 
+	/**
+	 * Surface link params the bundled dae drops (e.g. hysteria2 salamander
+	 * obfs) on a batch pull. Without this a subscription can import a node
+	 * that never connects and the user has nothing to go on.
+	 */
+	function warnCompatibility(nodes: NodeDto[]) {
+		const byCode = new Map<string, { message: string; nodes: string[] }>();
+		for (const node of nodes) {
+			const warnings: ImportWarning[] = node.warnings ?? [];
+			for (const warning of warnings) {
+				const entry = byCode.get(warning.code) ?? { message: warning.message, nodes: [] };
+				entry.nodes.push(node.name);
+				byCode.set(warning.code, entry);
+			}
+		}
+		for (const [code, entry] of byCode) {
+			toast.warning({
+				id: `compat-${code}`,
+				title: t('nodes.compatWarningTitle', { count: entry.nodes.length }),
+				description: entry.message
+			});
+		}
+	}
+
 	async function load() {
 		try {
 			const response = await listSubscriptions();
@@ -78,6 +104,7 @@
 			toast.success({
 				title: t('subscriptions.imported', { count: response.subscription.node_count })
 			});
+			warnCompatibility(response.nodes ?? []);
 			url = '';
 			tag = '';
 			importOpen = false;
@@ -98,6 +125,7 @@
 			toast.success({
 				title: t('subscriptions.refreshed', { count: response.subscription.node_count })
 			});
+			warnCompatibility(response.nodes ?? []);
 			await load();
 		} catch (cause) {
 			toast.error({

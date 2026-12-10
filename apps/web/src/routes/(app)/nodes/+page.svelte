@@ -410,6 +410,16 @@
 								<td data-label={t('nodes.col.name')}>
 									{#if node.country_code}<span class="flag" title={node.country_code}>{countryFlag(node.country_code)}</span>{/if}<strong>{node.name}</strong>
 									{#if node.tag}<span class="tag">{node.tag}</span>{/if}
+									{#if node.warnings?.length}
+										<!-- Permanent, not a toast: this node can never connect
+										     while the bundled dae drops its parameters. -->
+										<span
+											class="warn-badge"
+											role="img"
+											title={node.warnings.map((warning) => warning.message).join('\n')}
+											aria-label={node.warnings.map((warning) => warning.message).join(' ')}
+										>{t('nodes.compatBadge')}</span>
+									{/if}
 								</td>
 								<td data-label={t('nodes.col.protocol')} class="data-meta">{node.protocol ?? t('common.emDash')}</td>
 								<td data-label={t('nodes.col.address')} class="data-meta address">{node.address ?? t('common.emDash')}</td>
@@ -542,6 +552,22 @@
 		text-decoration: underline;
 		text-decoration-color: var(--line-strong);
 		text-underline-offset: 0.2em;
+	}
+
+	/* A node whose link params the bundled dae drops can never connect; the
+	   badge keeps that visible after the import toast is gone. */
+	.warn-badge {
+		display: inline-block;
+		margin-left: 0.4rem;
+		padding: 0.05rem 0.35rem;
+		border: 1px solid var(--warn-line, #b45309);
+		border-radius: 999px;
+		color: var(--warn-ink, #b45309);
+		font-family: var(--font-mono);
+		font-size: 0.62rem;
+		line-height: 1.4;
+		white-space: nowrap;
+		cursor: help;
 	}
 
 	.address {

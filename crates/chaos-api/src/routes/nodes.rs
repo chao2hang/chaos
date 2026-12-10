@@ -63,7 +63,7 @@ pub struct ImportWarning {
 }
 
 /// Localized warnings for parameters the bundled dae silently drops.
-fn compatibility_warnings(locale: chaos_i18n::Locale, link: &str) -> Vec<ImportWarning> {
+pub(crate) fn compatibility_warnings(locale: chaos_i18n::Locale, link: &str) -> Vec<ImportWarning> {
     chaos_core::link::link_compatibility_warnings(link)
         .into_iter()
         .map(|code| ImportWarning {
@@ -141,10 +141,21 @@ pub fn nodes_router() -> Router<AppState> {
 async fn list_nodes_handler(
     _user: AuthUser,
     State(state): State<AppState>,
+    RequestLocale(locale): RequestLocale,
 ) -> Result<Json<ListNodesResponse>, ApiError> {
     let nodes = list_nodes(&state.pool).await?;
     Ok(Json(ListNodesResponse {
-        nodes: nodes.into_iter().map(NodeDto::from).collect(),
+        nodes: nodes
+            .into_iter()
+            .map(|node| {
+                let mut dto = NodeDto::from(node);
+                // Nodes also arrive through subscription sync, which has no
+                // per-node response of its own the user ever reads — the list
+                // is where a permanently-broken node must carry its warning.
+                dto.warnings = compatibility_warnings(locale, &dto.link);
+                dto
+            })
+            .collect(),
     }))
 }
 
@@ -589,6 +600,67 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(delete.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn list_carries_obfs_warning_for_nodes_synced_from_a_subscription() {
+        let (app, state) = test_app().await;
+        let token = issue_token("u1", "admin", &state.jwt_secret).unwrap();
+
+        // Nodes that arrive via subscription sync never pass through the
+        // import endpoint, so the list itself has to carry the warning —
+        // otherwise a permanently-broken node looks perfectly healthy.
+        for (id, link) in [
+            (
+                "n-obfs",
+                "hysteria2://u@9.9.9.9:8443/?obfs=salamander&obfs-password=pw#obfs",
+            ),
+            (
+                "n-range",
+                "hysteria2://u@9.9.9.9:30000-30049/?insecure=1#range",
+            ),
+        ] {
+            sqlx::query(
+                "INSERT INTO nodes (id, name, link, protocol, address, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            )
+            .bind(id)
+            .bind(id)
+            .bind(link)
+            .bind("hysteria2")
+            .bind("9.9.9.9:8443")
+            .bind("now")
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        }
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/nodes")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("accept-language", "zh-CN")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_body(res).await;
+        let nodes = body["nodes"].as_array().unwrap();
+
+        let obfs = nodes.iter().find(|n| n["id"] == "n-obfs").unwrap();
+        let warnings = obfs["warnings"]
+            .as_array()
+            .expect("obfs node must carry warnings in the list");
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0]["code"], "hysteria2_obfs_unsupported");
+
+        // The hop-range node is supported by the bundled dae: no warning, and
+        // the field stays out of the payload entirely.
+        let range = nodes.iter().find(|n| n["id"] == "n-range").unwrap();
+        assert!(range["warnings"].is_null());
     }
 
     #[tokio::test]

@@ -124,6 +124,9 @@ export function apiErrorText(err: { code?: string; message?: string } | null | u
 		const key = `error.${err.code}`;
 		const localized = lookup(i18n.locale, key);
 		if (localized) return localized;
+		// An unlocalized code is still a lead: surface it instead of a generic
+		// "something went wrong" that tells the user nothing.
+		return t('error.unknownWithCode', { code: err.code });
 	}
 	return err.message || t('error.unknown');
 }

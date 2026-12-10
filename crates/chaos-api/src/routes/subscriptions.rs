@@ -21,6 +21,7 @@ use chaos_store::{
 use crate::auth::{AdminUser, AuthUser};
 use crate::error::ApiError;
 use crate::locale::RequestLocale;
+use crate::routes::nodes::{compatibility_warnings, ImportWarning};
 use crate::routes::orchestration::{
     active_plan_references_any_node, mark_republish_if_published_node_added,
     mark_republish_if_published_source_changed, orchestration_references_any_source,
@@ -105,6 +106,13 @@ pub struct NodeDto {
     pub subscription_id: Option<String>,
     pub created_at: String,
     pub country_code: Option<String>,
+    /// Non-empty only for links whose parameters the bundled dae silently
+    /// drops (e.g. hysteria2 salamander obfs). Subscription import/refresh
+    /// carries them too: a batch pull is where such links actually show up,
+    /// so staying silent there leaves the user with a node that can never
+    /// connect and no hint why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<ImportWarning>,
 }
 
 impl From<Node> for NodeDto {
@@ -119,8 +127,22 @@ impl From<Node> for NodeDto {
             subscription_id: n.subscription_id,
             created_at: n.created_at,
             country_code: n.country_code,
+            warnings: Vec::new(),
         }
     }
+}
+
+/// Map subscription nodes to DTOs, attaching the link-compatibility warnings
+/// the bundled dae would otherwise swallow silently.
+fn nodes_with_warnings(nodes: Vec<Node>, locale: chaos_i18n::Locale) -> Vec<NodeDto> {
+    nodes
+        .into_iter()
+        .map(|node| {
+            let mut dto = NodeDto::from(node);
+            dto.warnings = compatibility_warnings(locale, &dto.link);
+            dto
+        })
+        .collect()
 }
 
 #[derive(Debug, Serialize)]
@@ -240,7 +262,7 @@ async fn import_subscription(
                 // Admin-only endpoint: the caller may see the real URL.
                 false,
             ),
-            nodes: nodes.into_iter().map(NodeDto::from).collect(),
+            nodes: nodes_with_warnings(nodes, locale),
         })),
         Err(e) => {
             let _ = update_subscription_meta(&state.pool, &sub.id, "error").await;
@@ -272,7 +294,7 @@ async fn refresh_subscription(
                 // Admin-only endpoint: the caller may see the real URL.
                 false,
             ),
-            nodes: nodes.into_iter().map(NodeDto::from).collect(),
+            nodes: nodes_with_warnings(nodes, locale),
         })),
         Err(e) => {
             let _ = update_subscription_meta(&state.pool, &sub.id, "error").await;
@@ -1085,5 +1107,46 @@ mod tests {
         ensure_removed_nodes_unreferenced(&state, &HashSet::new(), Locale::En)
             .await
             .expect("empty removal set is always allowed");
+    }
+
+    /// A subscription pull is the main way obfs links reach the database, and
+    /// it has no import-result payload of its own: the refresh response's node
+    /// list must carry the warning or the user never learns the node is dead.
+    #[test]
+    fn subscription_node_dtos_carry_compatibility_warnings() {
+        let node = |id: &str, link: &str| Node {
+            id: id.into(),
+            name: id.into(),
+            tag: None,
+            link: link.into(),
+            protocol: Some("hysteria2".into()),
+            address: Some("9.9.9.9:8443".into()),
+            subscription_id: Some("sub-1".into()),
+            created_at: "now".into(),
+            country_code: None,
+        };
+        let dtos = nodes_with_warnings(
+            vec![
+                node(
+                    "obfs",
+                    "hysteria2://u@9.9.9.9:8443/?obfs=salamander&obfs-password=pw#obfs",
+                ),
+                node(
+                    "range",
+                    "hysteria2://u@9.9.9.9:30000-30049/?insecure=1#range",
+                ),
+            ],
+            Locale::En,
+        );
+
+        assert_eq!(dtos[0].warnings.len(), 1);
+        assert_eq!(
+            dtos[0].warnings[0].code,
+            chaos_core::link::WARN_HYSTERIA2_OBFS_UNSUPPORTED
+        );
+        assert!(!dtos[0].warnings[0].message.is_empty());
+
+        // Hop ranges are supported by the bundled dae: no warning.
+        assert!(dtos[1].warnings.is_empty());
     }
 }

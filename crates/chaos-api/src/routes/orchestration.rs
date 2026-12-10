@@ -176,11 +176,39 @@ async fn capabilities(
     }))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 struct SimulateRequest {
     document: OrchestrationDocument,
-    #[serde(default)]
     probe: RouteProbe,
+}
+
+/// Accept both `{ "document": …, "probe": … }` and a bare document (probe then
+/// defaults to empty), matching `validate` / `publish` / `plan`.
+impl<'de> Deserialize<'de> for SimulateRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let map = value
+            .as_object()
+            .ok_or_else(|| serde::de::Error::custom("expected a JSON object"))?;
+        let (doc_value, probe_value) = match map.get("document") {
+            Some(inner) => (inner.clone(), map.get("probe").cloned()),
+            None if map.contains_key("nodes") || map.contains_key("edges") => (value.clone(), None),
+            None => {
+                return Err(serde::de::Error::custom(
+                    "expected a document: send either the graph itself or {\"document\": …}",
+                ))
+            }
+        };
+        let document = serde_json::from_value(doc_value).map_err(serde::de::Error::custom)?;
+        let probe = match probe_value {
+            Some(inner) => serde_json::from_value(inner).map_err(serde::de::Error::custom)?,
+            None => RouteProbe::default(),
+        };
+        Ok(SimulateRequest { document, probe })
+    }
 }
 
 async fn simulate_document(
@@ -255,24 +283,92 @@ async fn put_orchestration(
     Ok(Json(document))
 }
 
+/// Request body for the endpoints that take a whole document.
+///
+/// `validate` / `publish` take a bare document while `plan` / `simulate` take
+/// `{ "document": … }`. A caller that guessed the wrong envelope used to
+/// deserialize into an all-default document, which `normalize_document` then
+/// filled with the start/end/direct skeleton — so the publish succeeded and
+/// silently replaced a working config with "everything goes direct".
+///
+/// Accept both shapes and refuse anything that is neither, so the mistake
+/// surfaces as a 400 instead of destroying the live configuration.
+#[derive(Debug, Deserialize)]
+#[serde(transparent)]
+struct DocumentPayload(serde_json::Value);
+
+impl DocumentPayload {
+    fn into_document(self, locale: chaos_i18n::Locale) -> Result<OrchestrationDocument, ApiError> {
+        let value = self.0;
+        let map = match value {
+            serde_json::Value::Object(ref map) => map,
+            _ => return Err(ApiError::bad_request("invalid_document", locale)),
+        };
+        // Envelope form wins when present; otherwise the payload must at least
+        // carry the graph so an accidental `{}` cannot pass as a document.
+        let doc_value = match map.get("document") {
+            Some(inner) => inner.clone(),
+            None if map.contains_key("nodes") || map.contains_key("edges") => value,
+            None => return Err(ApiError::bad_request("empty_document", locale)),
+        };
+        serde_json::from_value(doc_value)
+            .map_err(|_| ApiError::bad_request("invalid_document", locale))
+    }
+}
+
 async fn validate_document(
     user: ExternalUser,
     RequestLocale(locale): RequestLocale,
-    Json(document): Json<OrchestrationDocument>,
+    Json(payload): Json<DocumentPayload>,
 ) -> Result<Json<ValidationReport>, ApiError> {
     user.require_scope("orchestration:validate", locale)?;
-    let document = normalize_document(document);
+    let document = normalize_document(payload.into_document(locale)?);
     check_document_limits(&document, locale)?;
     Ok(Json(document.validate()))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug)]
 struct PlanRequest {
     document: OrchestrationDocument,
     /// If true, the caller explicitly accepts groups with only one healthy
     /// member. This only affects the recommendation, never graph validity.
-    #[serde(default)]
     allow_degraded_groups: bool,
+}
+
+/// Accept both `{ "document": …, "allow_degraded_groups": … }` and a bare
+/// document, matching what `validate` / `publish` accept. Guessing the wrong
+/// envelope must not change the outcome.
+impl<'de> Deserialize<'de> for PlanRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        let map = value
+            .as_object()
+            .ok_or_else(|| serde::de::Error::custom("expected a JSON object"))?;
+        let (doc_value, allow_degraded_groups) = match map.get("document") {
+            Some(inner) => (
+                inner.clone(),
+                map.get("allow_degraded_groups")
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false),
+            ),
+            None if map.contains_key("nodes") || map.contains_key("edges") => {
+                (value.clone(), false)
+            }
+            None => {
+                return Err(serde::de::Error::custom(
+                    "expected a document: send either the graph itself or {\"document\": …}",
+                ))
+            }
+        };
+        let document = serde_json::from_value(doc_value).map_err(serde::de::Error::custom)?;
+        Ok(PlanRequest {
+            document,
+            allow_degraded_groups,
+        })
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -495,12 +591,12 @@ async fn publish_document(
     admin: ExternalUser,
     State(state): State<AppState>,
     RequestLocale(locale): RequestLocale,
-    Json(document): Json<OrchestrationDocument>,
+    Json(payload): Json<DocumentPayload>,
 ) -> Result<Json<PublishResponse>, ApiError> {
     admin.require_admin(locale)?;
     admin.require_scope("orchestration:publish", locale)?;
     let _runtime_guard = state.runtime_lock.lock().await;
-    let document = normalize_document(document);
+    let document = normalize_document(payload.into_document(locale)?);
     check_document_limits(&document, locale)?;
     let catalog = SourceCatalog::load(&state).await?;
     let (document, plan) = prepare_publish_plan(document, &catalog)
@@ -1738,5 +1834,77 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    /// A body that carries neither the graph nor a `document` envelope must be
+    /// rejected. Accepting it would normalize an empty document into the
+    /// start/end/direct skeleton and publish that, silently replacing a working
+    /// proxy config with "everything goes direct".
+    #[test]
+    fn document_payload_rejects_bodies_without_a_graph() {
+        for empty in [
+            "{}",
+            r#"{"version":5}"#,
+            r#"{"allow_degraded_groups":true}"#,
+        ] {
+            let payload: DocumentPayload = serde_json::from_str(empty).unwrap();
+            let err = payload.into_document(Locale::En).unwrap_err();
+            assert_eq!(err.code, "empty_document", "body {empty} must be rejected");
+        }
+
+        // Non-object payloads are invalid, not empty.
+        let payload: DocumentPayload = serde_json::from_str("[]").unwrap();
+        assert_eq!(
+            payload.into_document(Locale::En).unwrap_err().code,
+            "invalid_document"
+        );
+    }
+
+    /// Both envelopes must produce the same document, so a caller that guessed
+    /// the wrong one cannot end up publishing something else.
+    #[test]
+    fn document_payload_accepts_bare_and_wrapped_shapes() {
+        let doc = OrchestrationDocument {
+            version: ORCHESTRATION_VERSION,
+            nodes: vec![start_node(), end_node()],
+            edges: vec![FlowEdge::new("end-direct", "end", "direct")],
+            viewport: FlowViewport::default(),
+        };
+        let bare = serde_json::to_value(&doc).unwrap();
+        let wrapped = serde_json::json!({ "document": bare.clone() });
+
+        let from_bare: DocumentPayload = serde_json::from_value(bare).unwrap();
+        let from_wrapped: DocumentPayload = serde_json::from_value(wrapped).unwrap();
+
+        assert_eq!(
+            from_bare.into_document(Locale::En).unwrap(),
+            from_wrapped.into_document(Locale::En).unwrap()
+        );
+    }
+
+    /// `plan` / `simulate` must accept the same two shapes, otherwise a client
+    /// has to remember a different body per endpoint.
+    #[test]
+    fn plan_and_simulate_accept_both_shapes() {
+        let doc = OrchestrationDocument {
+            version: ORCHESTRATION_VERSION,
+            nodes: vec![start_node(), end_node()],
+            edges: vec![FlowEdge::new("end-direct", "end", "direct")],
+            viewport: FlowViewport::default(),
+        };
+        let bare = serde_json::to_value(&doc).unwrap();
+        let wrapped =
+            serde_json::json!({ "document": bare.clone(), "allow_degraded_groups": true });
+
+        let plan_bare: PlanRequest = serde_json::from_value(bare.clone()).unwrap();
+        let plan_wrapped: PlanRequest = serde_json::from_value(wrapped.clone()).unwrap();
+        assert_eq!(plan_bare.document, plan_wrapped.document);
+        assert!(!plan_bare.allow_degraded_groups);
+        assert!(plan_wrapped.allow_degraded_groups);
+
+        let sim_bare: SimulateRequest = serde_json::from_value(bare).unwrap();
+        let sim_wrapped: SimulateRequest = serde_json::from_value(wrapped).unwrap();
+        assert_eq!(sim_bare.document, sim_wrapped.document);
+        assert_eq!(sim_bare.probe, RouteProbe::default());
     }
 }
