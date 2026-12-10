@@ -308,8 +308,18 @@ fn archive_backup(
         .arg("-C")
         .arg(staging)
         .args(&members)
-        .status()
-        .map_err(|e| ApiError::internal_logged(locale, format!("run tar: {e}")))?;
+        .status();
+    let status = match status {
+        Ok(status) => status,
+        Err(error) => {
+            let _ = std::fs::remove_dir_all(staging);
+            let _ = std::fs::remove_file(&backup_path);
+            return Err(ApiError::internal_logged(
+                locale,
+                format!("run tar: {error}"),
+            ));
+        }
+    };
 
     let _ = std::fs::remove_dir_all(staging);
 
@@ -349,6 +359,9 @@ fn tempfile_dir(parent: &Path, locale: chaos_i18n::Locale) -> Result<PathBuf, Ap
     let path = parent.join(name);
     std::fs::create_dir_all(&path)
         .map_err(|e| ApiError::internal_logged(locale, format!("create staging: {e}")))?;
+    // The staging copy holds the same password hashes and node credentials as
+    // the database; keep it closed to other local accounts.
+    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
     Ok(path)
 }
 
