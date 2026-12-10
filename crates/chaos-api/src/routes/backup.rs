@@ -401,9 +401,15 @@ async fn download_backup(
 /// Caller should restart chaos-api after restore so SQLite pool reloads the file.
 async fn restore_backup(
     _admin: AdminUser,
+    State(state): State<AppState>,
     RequestLocale(locale): RequestLocale,
     Json(body): Json<RestoreRequest>,
 ) -> Result<Json<RestoreResponse>, ApiError> {
+    // A concurrent `Apply` renders `config.dae` from the *current* database and
+    // then hot-reloads dae; a restore replacing that file mid-apply would leave
+    // the data plane running a config that is no longer on disk. Serialize with
+    // the same lock the apply/publish paths use.
+    let _runtime_guard = state.runtime_lock.lock().await;
     // `tar -xzf` and the file replacements below are blocking, so run them off
     // the async worker threads.
     tokio::task::spawn_blocking(move || restore_backup_blocking(body.name, locale))
@@ -867,6 +873,122 @@ mod tests {
             std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777,
             0o600
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// End-to-end through the handler: an archive whose `chaos.db` member is a
+    /// symlink must be rejected and the live database left untouched.
+    #[tokio::test]
+    async fn restore_rejects_a_symlinked_database_member() {
+        let _guard = ENV_LOCK.lock().await;
+
+        let dir = std::env::temp_dir().join(format!("chaos-backup-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let backups = dir.join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        let db = dir.join("chaos.db");
+
+        let pool = open_file(&db).await;
+        migrate(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, created_at, role) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind("u1")
+        .bind("admin")
+        .bind("test-hash")
+        .bind("now")
+        .bind("admin")
+        .execute(&pool)
+        .await
+        .unwrap();
+        let token = {
+            let state = AppState::new(pool.clone(), "test-secret-key-for-jwt-hs256".to_string());
+            crate::auth::issue_token("u1", "admin", &state.jwt_secret).unwrap()
+        };
+
+        // Archive whose chaos.db is a symlink to a harmless file.
+        let staging = dir.join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::os::unix::fs::symlink(dir.join("victim"), staging.join("chaos.db")).unwrap();
+        std::fs::write(dir.join("victim"), b"SQLite format 3\0not really").unwrap();
+        std::process::Command::new("tar")
+            .arg("-czf")
+            .arg(backups.join("evil.tar.gz"))
+            .arg("-C")
+            .arg(&staging)
+            .arg("chaos.db")
+            .status()
+            .expect("tar");
+
+        std::env::set_var("CHAOS_BACKUP_DIR", &backups);
+        std::env::set_var("CHAOS_DATABASE_URL", format!("sqlite:{}", db.display()));
+        std::env::set_var("CHAOS_DAE_WORK_DIR", dir.join("dae"));
+
+        let app = backup_router().with_state(AppState::new(
+            pool.clone(),
+            "test-secret-key-for-jwt-hs256".to_string(),
+        ));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/backups/restore")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"name":"evil.tar.gz"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        std::env::remove_var("CHAOS_BACKUP_DIR");
+        std::env::remove_var("CHAOS_DATABASE_URL");
+        std::env::remove_var("CHAOS_DAE_WORK_DIR");
+
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        assert_eq!(body["error"]["code"], "invalid_backup_archive");
+
+        // The live database must still be a working chaos database.
+        let (users,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(users, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A restore renames the live database away; SQLite then refuses writes with
+    /// SQLITE_READONLY_DBMOVED (1032). That must surface as a conflict telling
+    /// the operator to restart, not as an opaque 500.
+    #[tokio::test]
+    async fn write_after_database_swap_reports_restart_required() {
+        let dir = std::env::temp_dir().join(format!("chaos-backup-dbmoved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("chaos.db");
+
+        let pool = open_file(&db).await;
+        migrate(&pool).await.unwrap();
+
+        // Give the live file a new generation, exactly like a restore does.
+        let rollback = dir.join("chaos.db.pre-restore");
+        std::fs::rename(&db, &rollback).unwrap();
+        let fresh = dir.join("fresh.db");
+        std::fs::write(&fresh, std::fs::read(&rollback).unwrap()).unwrap();
+        std::fs::rename(&fresh, &db).unwrap();
+
+        let error = sqlx::query("INSERT INTO users (id, username, password_hash, created_at, role) VALUES ('x','x','x','x','admin')")
+            .execute(&pool)
+            .await
+            .expect_err("write must fail after the database file was replaced");
+        let converted: ApiError = error.into();
+        assert_eq!(converted.status, StatusCode::CONFLICT);
+        assert_eq!(converted.code, "database_restart_required");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
