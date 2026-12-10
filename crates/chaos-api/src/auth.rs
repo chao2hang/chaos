@@ -35,7 +35,12 @@ const MAX_USERNAME_LEN: usize = 128;
 const MIN_JWT_SECRET_BYTES: usize = 32;
 
 // Rate limiting constants
+/// Failed logins allowed per (peer address, username) pair.
 const MAX_LOGIN_ATTEMPTS: u32 = 5;
+/// Failed logins allowed per peer address across *all* usernames, so one source
+/// cannot spray a dictionary over every account by spending a fresh per-account
+/// budget on each name.
+const MAX_SPRAY_ATTEMPTS: u32 = 20;
 const LOCKOUT_DURATION_SECS: u64 = 900; // 15 minutes
 
 /// Cap on tracked keys. Both the peer address and the submitted username are
@@ -67,22 +72,22 @@ impl LoginRateLimiter {
 
     /// Check whether `key` is currently locked out.
     /// Returns (is_limited, remaining_attempts).
-    fn check(&mut self, key: &str) -> (bool, u32) {
+    fn check(&mut self, key: &str, limit: u32) -> (bool, u32) {
         self.sweep();
         let now = Instant::now();
         let Some(attempt) = self.attempts.get_mut(key) else {
-            return (false, MAX_LOGIN_ATTEMPTS);
+            return (false, limit);
         };
         // Reset once the lockout window has passed.
         if now.duration_since(attempt.last_attempt).as_secs() > LOCKOUT_DURATION_SECS {
             attempt.count = 0;
             attempt.last_attempt = now;
-            return (false, MAX_LOGIN_ATTEMPTS);
+            return (false, limit);
         }
-        if attempt.count >= MAX_LOGIN_ATTEMPTS {
+        if attempt.count >= limit {
             return (true, 0);
         }
-        (false, MAX_LOGIN_ATTEMPTS - attempt.count)
+        (false, limit - attempt.count)
     }
 
     /// Record a failed login attempt.
@@ -125,7 +130,7 @@ impl LoginRateLimiter {
                 (
                     key.clone(),
                     attempt.last_attempt,
-                    attempt.count >= MAX_LOGIN_ATTEMPTS,
+                    attempt.count >= MAX_LOGIN_ATTEMPTS || attempt.count >= MAX_SPRAY_ATTEMPTS,
                 )
             })
             .collect();
@@ -138,6 +143,28 @@ impl LoginRateLimiter {
 
 static RATE_LIMITER: LazyLock<Mutex<LoginRateLimiter>> =
     LazyLock::new(|| Mutex::new(LoginRateLimiter::new()));
+
+/// A throwaway Argon2 hash of a value nobody knows.
+///
+/// `login` verifies the submitted password against this when the username does
+/// not exist, so the missing-account path costs the same ~325 ms as a wrong
+/// password on a real account. Without it the two cases differ by three orders
+/// of magnitude and the login route answers "does this username exist?".
+static DUMMY_PASSWORD_HASH: LazyLock<String> = LazyLock::new(|| {
+    let mut bytes = [0u8; 32];
+    OsRng.fill_bytes(&mut bytes);
+    hash_password_locale(&hex::encode(bytes), Locale::En).unwrap_or_default()
+});
+
+/// Force the dummy hash to exist before the first login arrives.
+///
+/// Building it costs one Argon2 hash (~325 ms). Left lazy, the *first* request
+/// to `/auth/login` paid that on top of its own verify — a 644 ms answer for a
+/// missing user versus 325 ms for a real one, i.e. the timing oracle the dummy
+/// hash exists to close, still visible on the first probe after boot.
+pub fn warm_password_verifier() {
+    let _ = &*DUMMY_PASSWORD_HASH;
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Claims {
@@ -569,16 +596,33 @@ impl FromRequestParts<AppState> for ClientIp {
     }
 }
 
-/// Identity a login attempt is rate limited under.
+/// identities a login attempt is rate limited under.
 ///
-/// The peer address is preferred: keying on the username alone let an attacker
-/// try one password across unlimited usernames, each drawing a fresh budget.
+/// Two budgets are tracked for every attempt:
+///
+/// - `account` — one `(peer address, username)` pair, capped at
+///   [`MAX_LOGIN_ATTEMPTS`]. This is the budget for guessing *one* password.
+/// - `spray` — the peer address alone, capped at [`MAX_SPRAY_ATTEMPTS`], so one
+///   source cannot get a fresh per-account budget on every username it tries.
+///
+/// They used to be the same IP-only key. That made a single successful login
+/// clear the whole address's failure count, so an attacker holding any valid
+/// low-privilege account could reset the counter between bursts (`carl` logs in
+/// every 4 guesses) and brute-force the administrator indefinitely. Clearing a
+/// success only touches the account key; the spray counter is left alone.
+///
 /// Only the IP is used, never the port — the source port changes with every new
 /// connection, so including it would hand each attempt its own budget.
-fn rate_limit_key(client_ip: Option<std::net::SocketAddr>, username: &str) -> String {
+fn rate_limit_keys(
+    client_ip: Option<std::net::SocketAddr>,
+    username: &str,
+) -> (String, Option<String>) {
     match client_ip {
-        Some(addr) => format!("ip:{}", addr.ip()),
-        None => format!("user:{username}"),
+        Some(addr) => {
+            let ip = addr.ip();
+            (format!("ip:{ip}|user:{username}"), Some(format!("ip:{ip}")))
+        }
+        None => (format!("user:{username}"), None),
     }
 }
 
@@ -591,13 +635,17 @@ async fn login(
     validate_credentials(&body, locale)?;
 
     let username = body.username.trim();
-    let rate_key = rate_limit_key(client_ip, username);
+    let (account_key, spray_key) = rate_limit_keys(client_ip, username);
 
     // Check rate limiting
     {
         let mut limiter = RATE_LIMITER.lock().unwrap();
-        let (is_limited, _remaining) = limiter.check(&rate_key);
-        if is_limited {
+        let account_limited = limiter.check(&account_key, MAX_LOGIN_ATTEMPTS).0;
+        let spray_limited = spray_key
+            .as_deref()
+            .map(|key| limiter.check(key, MAX_SPRAY_ATTEMPTS).0)
+            .unwrap_or(false);
+        if account_limited || spray_limited {
             return Err(ApiError::coded(
                 axum::http::StatusCode::TOO_MANY_REQUESTS,
                 "too_many_attempts",
@@ -606,22 +654,31 @@ async fn login(
         }
     }
 
-    let user = find_user_by_username(&state.pool, username)
-        .await?
-        .ok_or_else(|| {
-            // Record failed attempt
-            RATE_LIMITER.lock().unwrap().record_failure(&rate_key);
-            ApiError::unauthorized("invalid_credentials", locale)
-        })?;
+    let Some(user) = find_user_by_username(&state.pool, username).await? else {
+        // Verify against a throwaway hash anyway: returning immediately made a
+        // missing account answer in ~1 ms while a real one paid for Argon2
+        // (~325 ms), which turned the login route into a username oracle.
+        let _ = verify_password_locale(&body.password, DUMMY_PASSWORD_HASH.as_str(), locale);
+        let mut limiter = RATE_LIMITER.lock().unwrap();
+        limiter.record_failure(&account_key);
+        if let Some(key) = spray_key.as_deref() {
+            limiter.record_failure(key);
+        }
+        return Err(ApiError::unauthorized("invalid_credentials", locale));
+    };
 
     if !verify_password_locale(&body.password, &user.password_hash, locale)? {
-        // Record failed attempt
-        RATE_LIMITER.lock().unwrap().record_failure(&rate_key);
+        let mut limiter = RATE_LIMITER.lock().unwrap();
+        limiter.record_failure(&account_key);
+        if let Some(key) = spray_key.as_deref() {
+            limiter.record_failure(key);
+        }
         return Err(ApiError::unauthorized("invalid_credentials", locale));
     }
 
-    // Clear rate limit on successful login
-    RATE_LIMITER.lock().unwrap().clear(&rate_key);
+    // A success only clears the account budget. The address-wide spray counter
+    // stays, otherwise any valid account resets the attacker's allowance.
+    RATE_LIMITER.lock().unwrap().clear(&account_key);
 
     let token = issue_token_with_role(
         &user.id,
@@ -755,24 +812,31 @@ mod tests {
     }
 
     #[test]
-    fn rate_limit_key_prefers_peer_address_over_username() {
+    fn rate_limit_keys_split_account_and_address_budgets() {
         let addr: std::net::SocketAddr = "203.0.113.7:51234".parse().unwrap();
-        // Address-keyed: one source spraying many usernames shares a budget.
-        assert_eq!(
-            rate_limit_key(Some(addr), "alice"),
-            rate_limit_key(Some(addr), "bob")
-        );
-        assert_eq!(rate_limit_key(Some(addr), "alice"), "ip:203.0.113.7");
+        let (alice, spray_alice) = rate_limit_keys(Some(addr), "alice");
+        let (bob, _spray_bob) = rate_limit_keys(Some(addr), "bob");
+        // Per-account key: guessing one password draws from one budget.
+        assert_ne!(alice, bob);
+        assert_eq!(alice, "ip:203.0.113.7|user:alice");
+        // The address-wide spray key is shared, so spraying usernames shares it.
+        assert_eq!(spray_alice.as_deref(), Some("ip:203.0.113.7"));
         // The source port must not split the budget: a new connection from the
         // same host has a different port but is still the same identity.
         let other_port: std::net::SocketAddr = "203.0.113.7:4096".parse().unwrap();
         assert_eq!(
-            rate_limit_key(Some(addr), "alice"),
-            rate_limit_key(Some(other_port), "alice")
+            rate_limit_keys(Some(other_port), "alice").0,
+            alice,
+            "source port split the account budget"
+        );
+        assert_eq!(
+            rate_limit_keys(Some(other_port), "alice").1.as_deref(),
+            Some("ip:203.0.113.7")
         );
         // Without connect info we fall back to the submitted username.
-        assert_eq!(rate_limit_key(None, "alice"), "user:alice");
-        assert_ne!(rate_limit_key(None, "alice"), rate_limit_key(None, "bob"));
+        let (anon, spray) = rate_limit_keys(None, "alice");
+        assert_eq!(anon, "user:alice");
+        assert!(spray.is_none());
     }
 
     #[test]
@@ -788,7 +852,7 @@ mod tests {
         );
         // The sweep inside `check` must drop the expired entry even though the
         // caller never asks about that key again.
-        assert!(!limiter.check("user:fresh").0);
+        assert!(!limiter.check("user:fresh", MAX_LOGIN_ATTEMPTS).0);
         assert!(!limiter.attempts.contains_key("user:stale"));
 
         // A spray of distinct keys must not pin memory.
@@ -796,7 +860,7 @@ mod tests {
             limiter.record_failure(&format!("user:spray-{i}"));
         }
         assert!(limiter.attempts.len() > MAX_TRACKED_KEYS);
-        let _ = limiter.check("user:someone");
+        let _ = limiter.check("user:someone", MAX_LOGIN_ATTEMPTS);
         assert!(limiter.attempts.len() <= MAX_TRACKED_KEYS);
     }
 
@@ -820,7 +884,7 @@ mod tests {
         // The eviction runs inside `check`, which also answers for `victim`.
         let before = limiter.attempts.len();
         assert!(
-            limiter.check(victim).0,
+            limiter.check(victim, MAX_LOGIN_ATTEMPTS).0,
             "eviction dropped a locked-out key and reset its budget"
         );
         assert!(
@@ -834,14 +898,82 @@ mod tests {
     fn rate_limiter_locks_out_one_identity_only() {
         let mut limiter = LoginRateLimiter::new();
         for _ in 0..MAX_LOGIN_ATTEMPTS {
-            assert!(!limiter.check("ip:198.51.100.4:1000").0);
-            limiter.record_failure("ip:198.51.100.4:1000");
+            assert!(
+                !limiter
+                    .check("ip:198.51.100.4|user:alice", MAX_LOGIN_ATTEMPTS)
+                    .0
+            );
+            limiter.record_failure("ip:198.51.100.4|user:alice");
         }
-        assert!(limiter.check("ip:198.51.100.4:1000").0);
+        assert!(
+            limiter
+                .check("ip:198.51.100.4|user:alice", MAX_LOGIN_ATTEMPTS)
+                .0
+        );
         // A different identity keeps its own budget.
-        assert!(!limiter.check("ip:198.51.100.5:1000").0);
-        limiter.clear("ip:198.51.100.4:1000");
-        assert!(!limiter.check("ip:198.51.100.4:1000").0);
+        assert!(
+            !limiter
+                .check("ip:198.51.100.4|user:bob", MAX_LOGIN_ATTEMPTS)
+                .0
+        );
+        limiter.clear("ip:198.51.100.4|user:alice");
+        assert!(
+            !limiter
+                .check("ip:198.51.100.4|user:alice", MAX_LOGIN_ATTEMPTS)
+                .0
+        );
+    }
+
+    /// The attack this replaced: hold any valid low-privilege account, spend 4
+    /// guesses on the admin, log in as yourself to clear the counter, repeat.
+    /// Interleaving must no longer reset the admin's budget.
+    #[test]
+    fn a_successful_login_does_not_reset_another_accounts_guess_budget() {
+        let addr: std::net::SocketAddr = "198.51.100.9:3000".parse().unwrap();
+        let (admin_key, spray) = rate_limit_keys(Some(addr), "admin");
+        let (carl_key, _) = rate_limit_keys(Some(addr), "carl");
+        let spray = spray.unwrap();
+
+        let mut limiter = LoginRateLimiter::new();
+        // Four wrong guesses at the admin password.
+        for _ in 0..(MAX_LOGIN_ATTEMPTS - 1) {
+            limiter.record_failure(&admin_key);
+            limiter.record_failure(&spray);
+        }
+        // carl's own credentials are valid: the handler clears *his* key only.
+        limiter.clear(&carl_key);
+        assert!(
+            !limiter.check(&admin_key, MAX_LOGIN_ATTEMPTS).0,
+            "one leftover guess must remain"
+        );
+        // That leftover is the fifth guess: the admin account locks out here.
+        limiter.record_failure(&admin_key);
+        limiter.record_failure(&spray);
+        assert!(
+            limiter.check(&admin_key, MAX_LOGIN_ATTEMPTS).0,
+            "carl's login reset the admin's guess budget"
+        );
+        assert_eq!(
+            limiter.check(&spray, MAX_SPRAY_ATTEMPTS).1,
+            MAX_SPRAY_ATTEMPTS - 5
+        );
+    }
+
+    /// A successful login on one account must not hand an attacker a fresh
+    /// budget for another account on the same address.
+    #[test]
+    fn clearing_one_account_keeps_the_address_spray_counter() {
+        let mut limiter = LoginRateLimiter::new();
+        let (account, spray) = rate_limit_keys(None, "admin");
+        let spray = spray.unwrap_or_else(|| "ip:198.51.100.4".to_string());
+        for _ in 0..MAX_SPRAY_ATTEMPTS {
+            limiter.record_failure(&spray);
+        }
+        limiter.clear(&account);
+        assert!(
+            limiter.check(&spray, MAX_SPRAY_ATTEMPTS).0,
+            "clearing an account released the address-wide spray budget"
+        );
     }
 
     #[tokio::test]

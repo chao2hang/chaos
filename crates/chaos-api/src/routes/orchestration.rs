@@ -270,12 +270,22 @@ async fn put_orchestration(
     admin: ExternalUser,
     State(state): State<AppState>,
     RequestLocale(locale): RequestLocale,
-    Json(document): Json<OrchestrationDocument>,
+    Json(payload): Json<DocumentPayload>,
 ) -> Result<Json<OrchestrationDocument>, ApiError> {
     admin.require_admin(locale)?;
+    // `require_admin` is satisfied by *any* API key, because only administrators
+    // can mint one — the key inherits its owner's role. Scopes are what keeps a
+    // read-only automation key from writing: without this check a key created
+    // with just `diagnostics:read` could replace (or blank) the operator's draft.
+    // Saving a draft is part of the publish workflow, so it takes the publish
+    // scope; JWT callers are unaffected (`has_scope` is always true for them).
+    admin.require_scope("orchestration:publish", locale)?;
     let _runtime_guard = state.runtime_lock.lock().await;
-    // Migrate first so v2 drafts are accepted and limits see version 3.
-    let document = normalize_document(document);
+    // Same hazard as publish: `{}` deserializes to an all-default document, and
+    // normalizing it then stores the start/end/direct skeleton over whatever the
+    // operator had in the editor. Reuse the shared envelope parser so an empty
+    // body is a 400 instead of a silent draft wipe.
+    let document = normalize_document(payload.into_document(locale)?);
     check_document_limits(&document, locale)?;
     let raw = serde_json::to_string(&document)
         .map_err(|error| ApiError::internal_logged(locale, error))?;
@@ -1926,5 +1936,121 @@ mod tests {
         let sim_wrapped: SimulateRequest = serde_json::from_value(wrapped).unwrap();
         assert_eq!(sim_bare.document, sim_wrapped.document);
         assert_eq!(sim_bare.probe, RouteProbe::default());
+    }
+
+    // --- API-key scope enforcement on the draft write ---------------------
+
+    async fn app_with_api_key(scopes: &[&str]) -> (Router, AppState, String) {
+        use chaos_store::{connect, migrate};
+        use sha2::{Digest, Sha256};
+
+        let pool = connect("sqlite::memory:").await.unwrap();
+        migrate(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, created_at, role) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind("u1")
+        .bind("admin")
+        .bind("test-hash")
+        .bind("now")
+        .bind("admin")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let secret = format!("chaos_sk_{}", "a".repeat(64));
+        let hash = Sha256::digest(secret.as_bytes());
+        let scopes_json = serde_json::to_string(&scopes).unwrap();
+        chaos_store::create_api_key(
+            &pool,
+            "u1",
+            "test",
+            &secret[..17],
+            &hex::encode(hash),
+            &scopes_json,
+        )
+        .await
+        .unwrap();
+
+        let state = AppState::new(pool, "test-secret-key-for-jwt-hs256".to_string());
+        let app = Router::new()
+            .nest("/api/v1", orchestration_router())
+            .with_state(state.clone());
+        (app, state, secret)
+    }
+
+    async fn put_draft_with_key(
+        body: serde_json::Value,
+        scopes: &[&str],
+    ) -> (StatusCode, serde_json::Value) {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let (app, _state, key) = app_with_api_key(scopes).await;
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/orchestration")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {key}"))
+                    .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, json)
+    }
+
+    /// A key minted for read-only monitoring must not be able to replace the
+    /// draft: `require_admin` alone passes for every API key (only admins can
+    /// create one), so the scope check is the only thing that stops it.
+    #[tokio::test]
+    async fn draft_write_requires_the_publish_scope_for_api_keys() {
+        use axum::http::StatusCode;
+        let doc = serde_json::json!({
+            "version": ORCHESTRATION_VERSION,
+            "nodes": [
+                {"id": "start", "type": "start", "position": {"x": 0.0, "y": 0.0}},
+                {"id": "end", "type": "end", "position": {"x": 0.0, "y": 0.0}},
+                {"id": "direct", "type": "builtin", "position": {"x": 0.0, "y": 0.0},
+                 "data": {"builtin": "direct"}}
+            ],
+            "edges": [{"id": "end-direct", "source": "end", "target": "direct"}]
+        });
+        let (status, body) = put_draft_with_key(doc.clone(), &["diagnostics:read"]).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+        assert_eq!(body["error"]["code"], "api_key_scope_required");
+
+        let (status, body) = put_draft_with_key(doc.clone(), &["orchestration:read"]).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "body: {body}");
+
+        let (status, body) = put_draft_with_key(doc, &["orchestration:publish"]).await;
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+    }
+
+    /// `{}` used to deserialize to an all-default document and then wipe the
+    /// stored draft with the start/end/direct skeleton — the same failure the
+    /// publish path already guards against.
+    #[tokio::test]
+    async fn draft_write_rejects_an_empty_document() {
+        use axum::http::StatusCode;
+        let (status, body) =
+            put_draft_with_key(serde_json::json!({}), &["orchestration:publish"]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        assert_eq!(body["error"]["code"], "empty_document");
+
+        let (status, body) = put_draft_with_key(
+            serde_json::json!({"document": {}}),
+            &["orchestration:publish"],
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
+        assert_eq!(body["error"]["code"], "empty_document");
     }
 }

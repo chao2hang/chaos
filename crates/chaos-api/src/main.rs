@@ -100,6 +100,9 @@ async fn main() -> anyhow::Result<()> {
     chaos_store::migrate(&pool).await?;
 
     let jwt_secret = load_or_create_jwt_secret()?;
+    // Hash the dummy password used by the login timing defence now, so the
+    // first login of the process does not pay for it and stand out.
+    auth::warm_password_verifier();
     let state = AppState::new(pool, jwt_secret);
     routes::orchestration::recover_pending_publication(&state).await?;
     // dae FATALs at startup when routing rules reference geoip()/geosite() and

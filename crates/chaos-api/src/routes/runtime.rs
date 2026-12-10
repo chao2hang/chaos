@@ -20,7 +20,7 @@ use futures_util::stream::Stream;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
 
-use crate::auth::{AdminUser, AuthUser};
+use crate::auth::{AdminUser, AuthUser, ExternalUser};
 use crate::error::ApiError;
 use crate::locale::RequestLocale;
 use crate::routes::network::load_network_config;
@@ -1519,9 +1519,13 @@ static DIAGNOSTICS_CACHE: std::sync::LazyLock<
 
 /// Check system environment for dae requirements.
 async fn get_diagnostics(
-    _user: AuthUser,
+    user: ExternalUser,
     RequestLocale(locale): RequestLocale,
 ) -> Result<Json<DiagnosticsResponse>, ApiError> {
+    // The scope exists in the key UI, so honour it here instead of rejecting
+    // every API-key caller with `invalid_token`: `AuthUser` only decodes JWTs,
+    // which made `diagnostics:read` a scope that could be granted and never used.
+    user.require_scope("diagnostics:read", locale)?;
     Ok(Json(
         read_diagnostics_within(DIAGNOSTICS_TTL, locale).await?,
     ))
@@ -2049,6 +2053,66 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         let _ = issue_token("u1", "admin", &state.jwt_secret);
+    }
+
+    async fn api_key_token(state: &AppState, scopes: &[&str]) -> String {
+        use sha2::{Digest, Sha256};
+        let secret = format!("chaos_sk_{}", "b".repeat(64));
+        let hash = Sha256::digest(secret.as_bytes());
+        chaos_store::create_api_key(
+            &state.pool,
+            "u1",
+            "test",
+            &secret[..17],
+            &hex::encode(hash),
+            &serde_json::to_string(&scopes).unwrap(),
+        )
+        .await
+        .unwrap();
+        secret
+    }
+
+    /// `diagnostics:read` is offered in the key UI, so the endpoint has to accept
+    /// an API key that carries it. It used to extract `AuthUser` (JWT only) and
+    /// answer every API-key caller `401 invalid_token`.
+    #[tokio::test]
+    async fn diagnostics_accepts_a_key_with_the_diagnostics_scope() {
+        let (app, state) = test_app().await;
+        let key = api_key_token(&state, &["diagnostics:read"]).await;
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/runtime/diagnostics")
+                    .header("authorization", format!("Bearer {key}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = json_body(res).await;
+        assert!(body.get("kernel_version").is_some());
+    }
+
+    #[tokio::test]
+    async fn diagnostics_rejects_a_key_without_the_diagnostics_scope() {
+        let (app, state) = test_app().await;
+        let key = api_key_token(&state, &["orchestration:read"]).await;
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/v1/runtime/diagnostics")
+                    .header("authorization", format!("Bearer {key}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        let body = json_body(res).await;
+        assert_eq!(body["error"]["code"], "api_key_scope_required");
     }
 
     #[tokio::test]
