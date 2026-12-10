@@ -23,7 +23,7 @@ import type {
 const EDGE_MARKER = { type: MarkerType.ArrowClosed, width: 18, height: 18 };
 const DEFAULT_VIEWPORT = { x: 0, y: 0, zoom: 0.85 };
 const DEFAULT_GROUP_POLICY = 'min_moving_avg';
-const GROUP_POLICIES = new Set(['min_moving_avg', 'min', 'random', 'fixed']);
+const GROUP_POLICIES = new Set(['min_moving_avg', 'min_avg10', 'min', 'random', 'fixed']);
 const MAX_RULE_PRIORITY = 9_999;
 export const MAX_RULE_MATCHERS = 16;
 const RESERVED_NAMES = new Set(['direct', 'must_direct', 'block']);

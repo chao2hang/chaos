@@ -218,6 +218,16 @@ async fn serve_web_ui(web_dir: PathBuf, req: Request<Body>) -> Response {
         return res.into_response();
     }
 
+    // Hashed build assets are immutable and must never resolve to the HTML
+    // shell: a stale tab asking for a chunk that the last deploy removed would
+    // otherwise get `200 text/html`, which the browser refuses as a module (MIME
+    // check) and the page dies with a bare "500 Internal Error" and no hint that
+    // a reload fixes it. A plain 404 lets `import()` fail fast and keeps the
+    // devtools/network panel honest.
+    if path.starts_with("/_app/") || path.starts_with("/assets/") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
     // SPA fallback shell
     if index.is_file() {
         let file = ServeFile::new(index);
@@ -296,4 +306,86 @@ async fn fetch_and_replace_subscription(
     )
     .await?;
     Ok(nodes.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Tests share one process, so each case needs its own copy of the build
+    /// output or they delete each other's fixture mid-assert.
+    fn web_dir(case: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("chaos-web-{}-{case}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("_app/immutable/chunks")).unwrap();
+        std::fs::write(
+            dir.join("index.html"),
+            "<!doctype html><html><body>shell</body></html>",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("dashboard.html"),
+            "<!doctype html><body>board</body>",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("_app/immutable/chunks/live.js"),
+            "export const x = 1;\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    async fn get(dir: &Path, uri: &str) -> (StatusCode, String, String) {
+        let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        let res = serve_web_ui(dir.to_path_buf(), req).await;
+        let status = res.status();
+        let content_type = res
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        (
+            status,
+            content_type,
+            String::from_utf8_lossy(&bytes).to_string(),
+        )
+    }
+
+    #[tokio::test]
+    async fn missing_hashed_asset_is_not_spa_fallback() {
+        // A tab left open across a deploy asks for a chunk the build no longer
+        // ships. Returning the HTML shell with 200 makes the browser refuse the
+        // module on the MIME check and the page shows "500 Internal Error"; a
+        // 404 lets the import fail as a plain network error.
+        let dir = web_dir("missing-asset");
+        let (status, content_type, _) = get(&dir, "/_app/immutable/chunks/gone.js").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(content_type.is_empty() || !content_type.contains("text/html"));
+    }
+
+    #[tokio::test]
+    async fn live_asset_and_prerendered_page_still_serve() {
+        let dir = web_dir("live-asset");
+        let (status, content_type, body) = get(&dir, "/_app/immutable/chunks/live.js").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(content_type.contains("javascript"));
+        assert!(body.contains("export const x"));
+
+        let (status, _, body) = get(&dir, "/dashboard").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("board"));
+    }
+
+    #[tokio::test]
+    async fn unknown_client_route_still_gets_the_shell() {
+        let dir = web_dir("client-route");
+        let (status, _, body) = get(&dir, "/definitely-not-a-page").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("shell"));
+    }
 }

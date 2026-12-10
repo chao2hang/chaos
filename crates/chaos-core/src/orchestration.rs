@@ -13,7 +13,11 @@ const MAX_RULE_PRIORITY: u32 = 9_999;
 /// Upper bound on conditions inside one rule node, keeping the compiled
 /// expression and the inspector usable.
 pub const MAX_RULE_MATCHERS: usize = 16;
-const GROUP_POLICIES: [&str; 4] = ["min_moving_avg", "min", "random", "fixed"];
+/// Selection policies the bundled dae accepts. Keep in sync with the group CRUD
+/// allow-list in `chaos-api/src/routes/groups.rs` and the editor dropdowns: a
+/// policy this list rejects can be saved through `/api/v1/groups` but then
+/// blocks every publish of the flow that references it.
+const GROUP_POLICIES: [&str; 5] = ["min_moving_avg", "min_avg10", "min", "random", "fixed"];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct OrchestrationDocument {
@@ -2617,6 +2621,47 @@ mod tests {
     fn ignores_legacy_edge_data() {
         let edge: FlowEdge = serde_json::from_str(r#"{"id":"e","source":"r","target":"direct","data":{"condition":"domain(old)","is_fallback":true}}"#).unwrap();
         assert!(serde_json::to_value(edge).unwrap().get("data").is_none());
+    }
+
+    #[test]
+    fn accepts_every_policy_the_group_api_lets_an_operator_pick() {
+        // `/api/v1/groups` allow-lists five policies and all three editor
+        // dropdowns offer min_avg10; a document built from those picks has to
+        // validate, or the group saves fine and every publish of the flow fails
+        // with a bare `orchestration_invalid`.
+        for policy in ["min_moving_avg", "min_avg10", "min", "random", "fixed"] {
+            let mut candidate = group();
+            candidate.data.policy = policy.into();
+            let document = OrchestrationDocument {
+                version: ORCHESTRATION_VERSION,
+                nodes: vec![
+                    start_node(),
+                    end_node(),
+                    rule(
+                        "rule",
+                        RuleMatcherKind::DomainSuffix,
+                        "example.com",
+                        Some(1),
+                    ),
+                    candidate,
+                    direct_builtin(),
+                ],
+                edges: vec![
+                    FlowEdge::new("s-r", "start", "rule"),
+                    FlowEdge::new("rule-group", "rule", "group"),
+                    FlowEdge::new("end-direct", "end", "direct"),
+                ],
+                viewport: FlowViewport::default(),
+            };
+            let report = document.validate();
+            assert!(
+                !report
+                    .issues
+                    .iter()
+                    .any(|issue| issue.code == "invalid_group_policy"),
+                "policy {policy} rejected by validation but offered in the UI"
+            );
+        }
     }
 
     #[test]
