@@ -116,6 +116,16 @@ impl IntoResponse for ApiError {
 impl From<sqlx::Error> for ApiError {
     fn from(err: sqlx::Error) -> Self {
         tracing::error!(?err, "database error");
+        // SQLite reports SQLITE_READONLY_DBMOVED (extended code 1032) when the
+        // database file was replaced or moved under an open connection — which
+        // is exactly what `POST /backups/restore` does to a running service.
+        // Every write then fails with a bare "Internal server error" that says
+        // nothing about the required restart. Report it as a conflict instead.
+        if let sqlx::Error::Database(db_err) = &err {
+            if db_err.code().as_deref() == Some("1032") {
+                return ApiError::conflict("database_restart_required", Locale::En);
+            }
+        }
         // Default English when locale is unavailable (From impl has no request context).
         ApiError::internal(Locale::En)
     }
@@ -123,6 +133,13 @@ impl From<sqlx::Error> for ApiError {
 
 impl From<anyhow::Error> for ApiError {
     fn from(err: anyhow::Error) -> Self {
+        // `chaos-store` wraps sqlx errors in `anyhow`, so the SQLITE_READONLY_DBMOVED
+        // mapping above only reaches HTTP when the chain is unwrapped here.
+        if let Some(sqlx::Error::Database(db)) = err.downcast_ref::<sqlx::Error>() {
+            if db.code().as_deref() == Some("1032") {
+                return ApiError::conflict("database_restart_required", Locale::En);
+            }
+        }
         tracing::error!(error = %err, "internal error");
         ApiError::internal(Locale::En)
     }

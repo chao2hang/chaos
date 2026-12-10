@@ -839,6 +839,8 @@
   "flow.rule.migrateSelected": "已选 {count} 个域名",
   "error.admin_required": "需要管理员权限",
   "error.nothing_to_backup": "暂无可备份内容（数据库或 config.dae 不存在）。",
+  "error.database_restart_required": "数据库已被恢复替换，请重启 chaos-api 重新连接后再写入",
+  "error.invalid_backup_archive": "备份包中没有可恢复的 chaos 数据库或 dae 配置",
   "settings.systemUpdate": "系统更新",
   "settings.systemUpdateDescription": "检查已安装版本并应用 GitHub Release 更新。服务会自动重启；如果新版本健康检查失败，将自动回退。",
   "settings.currentVersion": "当前版本",

@@ -839,6 +839,8 @@
   "flow.rule.migrateSelected": "{count} domains selected",
   "error.admin_required": "Administrator privileges are required",
   "error.nothing_to_backup": "Nothing to back up yet (database or config.dae missing).",
+  "error.database_restart_required": "The database was replaced by a restore; restart chaos-api to reconnect before writing",
+  "error.invalid_backup_archive": "The archive does not contain a restorable chaos database or dae config",
   "settings.systemUpdate": "System update",
   "settings.systemUpdateDescription": "Check installed versions and apply GitHub release updates. The service restarts automatically and rolls back if the health check fails.",
   "settings.currentVersion": "Current version",

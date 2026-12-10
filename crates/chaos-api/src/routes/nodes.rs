@@ -247,13 +247,26 @@ async fn import_nodes(
             }
             Err(e) => {
                 tracing::error!(?e, "insert node failed");
+                // A restore replaces the database file under the live pool; the
+                // write then fails with SQLITE_READONLY_DBMOVED (1032). Say so
+                // instead of the useless "Database error", which the UI shows
+                // for every failed link.
+                let restart_required = matches!(
+                    &e,
+                    sqlx::Error::Database(db) if db.code().as_deref() == Some("1032")
+                );
+                let (code, message) = if restart_required {
+                    (
+                        "database_restart_required",
+                        error_message(locale, "database_restart_required"),
+                    )
+                } else {
+                    ("database_error", error_message(locale, "database_error"))
+                };
                 results.push(ImportItemResult::Err {
                     ok: false,
                     link: raw.to_string(),
-                    error: ImportErrorBody {
-                        code: "database_error",
-                        message: error_message(locale, "database_error"),
-                    },
+                    error: ImportErrorBody { code, message },
                 });
             }
         }
