@@ -367,6 +367,8 @@
   "groups.filterPlaceholder": "For example: hk",
   "groups.members": "Source preview",
   "groups.memberCount": "{count} nodes",
+  "groups.addAllNodes": "Add all ({count})",
+  "groups.clearAllNodes": "Clear members",
   "groups.sources": "Sources",
   "groups.routeCount": "Inbound rules",
   "groups.routeCountValue": "{count}",

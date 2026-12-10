@@ -197,6 +197,24 @@ async function closeForm() {
 		);
 	}
 
+	/** Membership as a set, so "select all" is one click instead of N. */
+	const selectedNodeIds = $derived(
+		new Set(sources.filter((s) => s.kind === 'node').map((s) => s.id))
+	);
+
+	function addAllNodes() {
+		const missing = inventoryNodes.filter((node) => !selectedNodeIds.has(node.id));
+		if (!missing.length) return;
+		sources = [
+			...sources,
+			...missing.map((node) => ({ kind: 'node' as const, id: node.id, weight: 1 }))
+		];
+	}
+
+	function clearAllNodes() {
+		sources = sources.filter((source) => source.kind !== 'node');
+	}
+
 	function applyFormToDocument(): boolean {
 		const normalizedName = name.trim();
 		if (!normalizedName) {
@@ -369,6 +387,26 @@ async function closeForm() {
 								})}
 							</span>
 						</div>
+						<div class="member-bulk">
+							<Button
+								type="button"
+								variant="ghost"
+								size="sm"
+								disabled={busy || inventoryNodes.length === 0}
+								onclick={addAllNodes}
+							>
+								{t('groups.addAllNodes', { count: inventoryNodes.length })}
+							</Button>
+							<Button
+								type="button"
+								variant="ghost"
+								size="sm"
+								disabled={busy || selectedNodeIds.size === 0}
+								onclick={clearAllNodes}
+							>
+								{t('groups.clearAllNodes')}
+							</Button>
+						</div>
 					</div>
 					<NodePickList
 						nodes={inventoryNodes}
@@ -532,6 +570,7 @@ async function closeForm() {
 		background: var(--surface-subtle);
 	}
 	.member-editor-header strong { display: block; font-size: 0.8rem; }
+	.member-bulk { display: flex; gap: var(--space-2); }
 	.member-editor-header span {
 		color: var(--ink-muted);
 		font-family: var(--font-mono);

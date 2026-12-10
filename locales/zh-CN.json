@@ -367,6 +367,8 @@
   "groups.filterPlaceholder": "例如：hk",
   "groups.members": "来源预览",
   "groups.memberCount": "{count} 个节点",
+  "groups.addAllNodes": "全部加入（{count}）",
+  "groups.clearAllNodes": "清空成员",
   "groups.sources": "来源构成",
   "groups.routeCount": "引用规则",
   "groups.routeCountValue": "{count} 条",
