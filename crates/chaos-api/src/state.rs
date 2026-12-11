@@ -2,6 +2,7 @@
 
 use sqlx::SqlitePool;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -18,6 +19,11 @@ pub struct AppState {
     pub runtime_lock: Arc<Mutex<()>>,
     /// Serialize self-update operations.
     pub update_lock: Arc<Mutex<()>>,
+    /// Set when `POST /backups/restore` replaced the database file underneath the
+    /// live pool. Every read then still answers from the previous database inode,
+    /// so rendering `config.dae` from it would push the pre-restore graph onto the
+    /// restored data plane. Only a restart reconnects the pool.
+    db_replaced: Arc<AtomicBool>,
 }
 
 impl AppState {
@@ -28,7 +34,18 @@ impl AppState {
             prober_bin: resolve_prober_bin(std::env::current_exe().ok()),
             runtime_lock: Arc::new(Mutex::new(())),
             update_lock: Arc::new(Mutex::new(())),
+            db_replaced: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Record that the database file was swapped by a restore.
+    pub fn mark_database_replaced(&self) {
+        self.db_replaced.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether a restore replaced the database file in this process lifetime.
+    pub fn database_replaced(&self) -> bool {
+        self.db_replaced.load(Ordering::SeqCst)
     }
 }
 

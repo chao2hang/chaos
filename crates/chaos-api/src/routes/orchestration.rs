@@ -1039,7 +1039,7 @@ fn assign_runtime_group_ids(document: &mut OrchestrationDocument) {
     }
 }
 
-fn normalize_document(mut document: OrchestrationDocument) -> OrchestrationDocument {
+pub(crate) fn normalize_document(mut document: OrchestrationDocument) -> OrchestrationDocument {
     document = chaos_core::orchestration::migrate_orchestration_document(document);
     let runtime_refs: HashMap<String, String> = document
         .nodes
@@ -1088,7 +1088,7 @@ fn map_prepare_error(error: PrepareError, locale: chaos_i18n::Locale) -> ApiErro
     }
 }
 
-fn check_document_limits(
+pub(crate) fn check_document_limits(
     document: &OrchestrationDocument,
     locale: chaos_i18n::Locale,
 ) -> Result<(), ApiError> {
@@ -1293,6 +1293,51 @@ pub(crate) async fn mark_republish_if_published_node_added(
         .await?;
     }
     Ok(affected)
+}
+
+/// Whether a node is still selected by a *tag-filtered* source group that the
+/// published graph references.
+///
+/// Tag-filtered groups have no `group_members` rows: their membership is
+/// recomputed from `nodes.tag` on every read. A `PATCH /nodes/{id}` that only
+/// changes `tag` therefore changes what the live group contains, while the
+/// published plan keeps the old member list. Nothing else in the update path
+/// notices, because the reference checks all match on ids.
+pub(crate) async fn published_tag_group_membership_changed(
+    state: &AppState,
+    tags: &[Option<&str>],
+) -> Result<bool, ApiError> {
+    let candidate_tags: HashSet<&str> = tags
+        .iter()
+        .flatten()
+        .map(|tag| tag.trim())
+        .filter(|tag| !tag.is_empty())
+        .collect();
+    if candidate_tags.is_empty() {
+        return Ok(false);
+    }
+    let Some(raw) =
+        chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_FLOW).await?
+    else {
+        return Ok(false);
+    };
+    let document: OrchestrationDocument = serde_json::from_str(&raw)
+        .map_err(|error| ApiError::internal_logged(chaos_i18n::Locale::En, error))?;
+    let groups = chaos_store::list_groups(&state.pool).await?;
+    let group_filters: HashMap<String, Option<String>> = groups
+        .into_iter()
+        .map(|group| (group.id, group.filter_tag))
+        .collect();
+    Ok(document.nodes.iter().any(|node| {
+        node.kind == FlowNodeKind::NodeGroup
+            && node.data.sources.iter().any(|source| match source {
+                GroupSource::Group { id, .. } => group_filters
+                    .get(id)
+                    .and_then(|filter| filter.as_deref())
+                    .is_some_and(|filter| candidate_tags.contains(filter)),
+                _ => false,
+            })
+    }))
 }
 
 pub(crate) async fn active_plan_references_any_node(

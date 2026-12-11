@@ -17,6 +17,7 @@ use crate::locale::RequestLocale;
 use crate::routes::orchestration::{
     active_plan_references_any_node, mark_republish_if_published_node_added,
     mark_republish_if_published_source_changed, orchestration_references_source,
+    published_tag_group_membership_changed,
 };
 use crate::state::AppState;
 
@@ -349,6 +350,8 @@ async fn update_node_handler(
 
     let address_changed = existing.address.as_deref() != address.as_deref();
     let link_changed = existing.link != raw;
+    let previous_tag = existing.tag.clone();
+    let tag_changed = previous_tag.as_deref() != tag_owned.as_deref();
 
     let _runtime_guard = state.runtime_lock.lock().await;
 
@@ -379,6 +382,24 @@ async fn update_node_handler(
             dto.tag.as_deref(),
         )
         .await?;
+    } else if tag_changed {
+        // A tag-only edit has no link change to trip the block above, but a
+        // tag-filtered source group selects its members from `nodes.tag`: the
+        // published plan keeps the old member list, so the node can silently
+        // leave (or join) a live group. Republishing is required either way.
+        let touched = published_tag_group_membership_changed(
+            &state,
+            &[previous_tag.as_deref(), dto.tag.as_deref()],
+        )
+        .await?;
+        if touched {
+            chaos_store::set_meta(
+                &state.pool,
+                chaos_store::META_ORCHESTRATION_NEEDS_REPUBLISH,
+                "true",
+            )
+            .await?;
+        }
     }
 
     drop(_runtime_guard);
@@ -403,7 +424,18 @@ async fn delete_node_handler(
     Path(id): Path<String>,
 ) -> Result<Json<DeleteNodeResponse>, ApiError> {
     let _runtime_guard = state.runtime_lock.lock().await;
-    if orchestration_references_source(&state, "node", &id).await?
+    // `group_members` cascades on node delete, so dropping a node that a source
+    // group lists silently strips that member from the group — and, if the
+    // group is what the flow references, the graph quietly stops expanding.
+    // Subscription refresh has always failed closed on exactly this
+    // (`ensure_removed_nodes_unreferenced`); this path did not, so the same
+    // deletion was refused through one endpoint and allowed through the other.
+    let group_member = chaos_store::list_all_group_members(&state.pool)
+        .await?
+        .iter()
+        .any(|member| member.node_id == id);
+    if group_member
+        || orchestration_references_source(&state, "node", &id).await?
         || active_plan_references_any_node(&state, &std::iter::once(id.clone()).collect()).await?
     {
         return Err(ApiError::conflict("resource_in_use", locale));
@@ -455,6 +487,16 @@ mod tests {
     async fn json_body(res: axum::response::Response) -> serde_json::Value {
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn authed(method: &str, uri: &str, token: &str, body: &str) -> Request<Body> {
+        Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
     }
 
     #[tokio::test]
@@ -559,6 +601,168 @@ mod tests {
             .unwrap();
         assert_eq!(del.status(), StatusCode::OK);
         assert_eq!(json_body(del).await["deleted"], true);
+    }
+
+    /// A tag-filtered source group has no `group_members` rows: its membership
+    /// is recomputed from `nodes.tag` on every read. Re-tagging a node therefore
+    /// changes what the live group contains while the published plan keeps the
+    /// old member list, so the graph must be marked for republish.
+    #[tokio::test]
+    async fn retagging_a_node_in_a_published_tag_group_requires_republish() {
+        let (app, state) = test_app().await;
+        let token = issue_token("u1", "admin", &state.jwt_secret).unwrap();
+
+        let group = chaos_store::insert_group(&state.pool, "bytag", "min", Some("edge"), 0)
+            .await
+            .unwrap();
+        insert_node_with_id(
+            &state.pool,
+            Some("n-tagged".into()),
+            NewNode {
+                name: "edge1",
+                tag: Some("edge"),
+                link: "trojan://pw@10.9.9.1:443#edge1",
+                protocol: Some("trojan"),
+                address: Some("10.9.9.1:443"),
+                subscription_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        let document = serde_json::json!({
+            "version": 5,
+            "nodes": [
+                {"id": "start", "type": "start", "position": {"x": 0, "y": 0}, "data": {}},
+                {"id": "g", "type": "node_group", "position": {"x": 400, "y": 0}, "data": {
+                    "name": "bytagflow", "policy": "min",
+                    "sources": [{"kind": "group", "id": group.id}]}},
+                {"id": "direct", "type": "builtin", "position": {"x": 600, "y": 200}, "data": {"builtin": "direct"}},
+                {"id": "end", "type": "end", "position": {"x": 800, "y": 0}, "data": {}}
+            ],
+            "edges": [{"id": "e3", "source": "end", "target": "g"}],
+            "viewport": {"x": 0.0, "y": 0.0, "zoom": 1.0}
+        })
+        .to_string();
+        chaos_store::set_meta(&state.pool, chaos_store::META_ORCHESTRATION_FLOW, &document)
+            .await
+            .unwrap();
+
+        // Link unchanged, tag moved out of the filter: no id changes, only the
+        // recomputed membership.
+        let patched = app
+            .oneshot(authed(
+                "PATCH",
+                "/api/v1/nodes/n-tagged",
+                &token,
+                r#"{"name":"edge1","tag":"retired","link":"trojan://pw@10.9.9.1:443#edge1"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(patched.status(), StatusCode::OK);
+
+        let marker =
+            chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_NEEDS_REPUBLISH)
+                .await
+                .unwrap();
+        assert_eq!(marker.as_deref(), Some("true"));
+    }
+
+    /// A tag edit on a node that no tag-filtered group selects is not a
+    /// configuration change and must not force a republish.
+    #[tokio::test]
+    async fn retagging_an_unrelated_node_does_not_require_republish() {
+        let (app, state) = test_app().await;
+        let token = issue_token("u1", "admin", &state.jwt_secret).unwrap();
+
+        insert_node_with_id(
+            &state.pool,
+            Some("n-plain".into()),
+            NewNode {
+                name: "plain",
+                tag: Some("plain"),
+                link: "trojan://pw@10.9.9.2:443#plain",
+                protocol: Some("trojan"),
+                address: Some("10.9.9.2:443"),
+                subscription_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        let document = serde_json::json!({
+            "version": 5,
+            "nodes": [
+                {"id": "start", "type": "start", "position": {"x": 0, "y": 0}, "data": {}},
+                {"id": "direct", "type": "builtin", "position": {"x": 600, "y": 200}, "data": {"builtin": "direct"}},
+                {"id": "end", "type": "end", "position": {"x": 800, "y": 0}, "data": {}}
+            ],
+            "edges": [{"id": "e3", "source": "end", "target": "direct"}],
+            "viewport": {"x": 0.0, "y": 0.0, "zoom": 1.0}
+        })
+        .to_string();
+        chaos_store::set_meta(&state.pool, chaos_store::META_ORCHESTRATION_FLOW, &document)
+            .await
+            .unwrap();
+
+        let patched = app
+            .oneshot(authed(
+                "PATCH",
+                "/api/v1/nodes/n-plain",
+                &token,
+                r#"{"name":"plain","tag":"elsewhere","link":"trojan://pw@10.9.9.2:443#plain"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(patched.status(), StatusCode::OK);
+
+        let marker =
+            chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_NEEDS_REPUBLISH)
+                .await
+                .unwrap();
+        assert!(marker.is_none(), "unrelated tag edit set {marker:?}");
+    }
+
+    /// `group_members` cascades on node delete. Dropping a member this way used
+    /// to be refused for subscription refresh but allowed here, which quietly
+    /// stripped the member from every group that listed it.
+    #[tokio::test]
+    async fn deleting_a_group_member_is_refused() {
+        let (app, state) = test_app().await;
+        let token = issue_token("u1", "admin", &state.jwt_secret).unwrap();
+
+        let group = chaos_store::insert_group(&state.pool, "g1", "min", None, 0)
+            .await
+            .unwrap();
+        insert_node_with_id(
+            &state.pool,
+            Some("n-member".into()),
+            NewNode {
+                name: "m",
+                tag: None,
+                link: "trojan://pw@10.9.9.3:443#m",
+                protocol: Some("trojan"),
+                address: Some("10.9.9.3:443"),
+                subscription_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        chaos_store::add_group_member(&state.pool, &group.id, "n-member", 1)
+            .await
+            .unwrap();
+
+        let deleted = app
+            .oneshot(authed("DELETE", "/api/v1/nodes/n-member", &token, ""))
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), StatusCode::CONFLICT);
+        assert_eq!(json_body(deleted).await["error"]["code"], "resource_in_use");
+        assert!(
+            chaos_store::get_node(&state.pool, "n-member")
+                .await
+                .unwrap()
+                .is_some(),
+            "the node was deleted anyway"
+        );
     }
 
     #[tokio::test]

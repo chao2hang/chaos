@@ -322,6 +322,17 @@ async fn delete_subscription_handler(
     if active_plan_references_any_node(&state, &subscription_nodes).await? {
         return Err(ApiError::conflict("resource_in_use", locale));
     }
+    // Deleting the subscription cascades its nodes (FK), which in turn cascades
+    // `group_members`: a group that listed those nodes would silently lose them,
+    // exactly what `ensure_removed_nodes_unreferenced` refuses on refresh. Apply
+    // the same rule here so the two delete paths agree.
+    let group_member = chaos_store::list_all_group_members(&state.pool)
+        .await?
+        .iter()
+        .any(|member| subscription_nodes.contains(&member.node_id));
+    if group_member {
+        return Err(ApiError::conflict("resource_in_use", locale));
+    }
     let deleted = delete_subscription(&state.pool, &id).await?;
     if !deleted {
         return Err(ApiError::not_found("not_found", locale));
@@ -927,6 +938,59 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// `DELETE /subscriptions/{id}` cascades its nodes, and `group_members`
+    /// cascades from the nodes. The refresh path refuses to drop a node a source
+    /// group still lists; deletion of the whole subscription used to do it.
+    #[tokio::test]
+    async fn deleting_a_subscription_whose_nodes_are_group_members_is_refused() {
+        let (app, state) = test_app().await;
+        let token = issue_token("u1", "admin", &state.jwt_secret).unwrap();
+
+        let sub = insert_subscription(&state.pool, Some("t"), "https://example.invalid/sub", "ok")
+            .await
+            .unwrap();
+        replace_subscription_nodes(
+            &state.pool,
+            &sub.id,
+            "ok",
+            &[NewSubscriptionNode {
+                id: Some("node-sub".into()),
+                name: "subnode".into(),
+                tag: Some("t".into()),
+                link: "trojan://u@1.2.3.4:443".into(),
+                protocol: Some("trojan".into()),
+                address: Some("1.2.3.4:443".into()),
+            }],
+        )
+        .await
+        .unwrap();
+        let group = chaos_store::insert_group(&state.pool, "g-sub", "min", None, 0)
+            .await
+            .unwrap();
+        chaos_store::add_group_member(&state.pool, &group.id, "node-sub", 1)
+            .await
+            .unwrap();
+
+        let deleted = app
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/api/v1/subscriptions/{}", sub.id))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), StatusCode::CONFLICT);
+        assert_eq!(json_body(deleted).await["error"]["code"], "resource_in_use");
+
+        let members = chaos_store::list_group_members(&state.pool, &group.id)
+            .await
+            .unwrap();
+        assert_eq!(members.len(), 1, "the member row survived");
     }
 
     /// Integration: insert subscription + replace nodes without live HTTP.

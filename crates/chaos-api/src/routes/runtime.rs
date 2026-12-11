@@ -502,6 +502,12 @@ pub(crate) async fn apply_current_config_locked(
     state: &AppState,
     locale: Locale,
 ) -> Result<ApplyResponse, ApiError> {
+    // After a restore the pool still reads the previous inode. Rendering from it
+    // would push the pre-restore graph onto the freshly restored data plane and
+    // silently revert half the restore. Only a restart fixes the pool.
+    if state.database_replaced() {
+        return Err(ApiError::conflict("database_restart_required", locale));
+    }
     if orchestration_needs_republish(state).await? {
         return Err(ApiError::conflict("orchestration_needs_republish", locale));
     }
@@ -1995,6 +2001,33 @@ mod tests {
     async fn json_body(res: axum::response::Response) -> serde_json::Value {
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// A restore swaps the database file under the live pool; every read after that
+    /// answers from the previous inode. Applying then renders the pre-restore graph
+    /// into `config.dae` and pushes it to the data plane, undoing the restore.
+    #[tokio::test]
+    async fn apply_after_a_database_restore_requires_a_restart() {
+        let (app, state) = test_app().await;
+        let token = issue_token("u1", "admin", &state.jwt_secret).unwrap();
+        state.mark_database_replaced();
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/runtime/apply")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            json_body(res).await["error"]["code"],
+            "database_restart_required"
+        );
     }
 
     #[tokio::test]

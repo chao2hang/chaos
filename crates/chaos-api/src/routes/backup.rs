@@ -425,11 +425,17 @@ async fn restore_backup(
     let _runtime_guard = state.runtime_lock.lock().await;
     // `tar -xzf` and the file replacements below are blocking, so run them off
     // the async worker threads.
-    tokio::task::spawn_blocking(move || restore_backup_blocking(body.name, locale))
+    let response = tokio::task::spawn_blocking(move || restore_backup_blocking(body.name, locale))
         .await
         .map_err(|error| {
             ApiError::internal_logged(locale, format!("restore task failed: {error}"))
-        })?
+        })??;
+    // The pool still holds the pre-restore inode: every later read answers from
+    // the old database, so `apply` would render that stale graph into
+    // `config.dae` and undo the restore on the data plane. Flag it and refuse
+    // until the process restarts.
+    state.mark_database_replaced();
+    Ok(response)
 }
 
 fn restore_backup_blocking(
