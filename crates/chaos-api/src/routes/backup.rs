@@ -237,6 +237,19 @@ async fn create_backup(
     State(state): State<AppState>,
     RequestLocale(locale): RequestLocale,
 ) -> Result<Json<CreateBackupResponse>, ApiError> {
+    // The archive pairs a database snapshot with the current `config.dae`. A
+    // publish/apply running between those two steps produces an archive whose
+    // database says one graph and whose config renders another; restoring it
+    // leaves the panel and the data plane disagreeing. Serialize with the
+    // lifecycle that writes both.
+    let _runtime_lock = state.runtime_lock.lock().await;
+    // `VACUUM INTO` still succeeds against the pool after `POST /restore`
+    // swapped the file, because it reads the *old* inode: the archive would
+    // silently hold the pre-restore database while being named "now". Refuse
+    // until the process reconnects.
+    if state.database_replaced() {
+        return Err(ApiError::conflict("database_restart_required", locale));
+    }
     let dir = backup_dir();
     tokio::fs::create_dir_all(&dir)
         .await
@@ -839,6 +852,71 @@ mod tests {
         assert!(
             listing.lines().any(|line| line == "chaos.db"),
             "archive members: {listing}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// After `POST /backups/restore` the pool still reads the previous inode, so
+    /// `VACUUM INTO` happily archives the *pre-restore* database under a fresh
+    /// timestamp. The operator would keep a "latest" archive that is a copy of
+    /// the data they just replaced.
+    #[tokio::test]
+    async fn create_backup_after_a_restore_requires_a_restart() {
+        let _guard = ENV_LOCK.lock().await;
+        let dir =
+            std::env::temp_dir().join(format!("chaos-backup-after-restore-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let backups = dir.join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        let db = dir.join("chaos.db");
+
+        let pool = open_file(&db).await;
+        migrate(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, created_at, role) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind("u1")
+        .bind("admin")
+        .bind("test-hash")
+        .bind("now")
+        .bind("admin")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let state = AppState::new(pool, "test-secret-key-for-jwt-hs256".to_string());
+        let token = crate::auth::issue_token("u1", "admin", &state.jwt_secret).unwrap();
+        let app = backup_router().with_state(state.clone());
+
+        std::env::set_var("CHAOS_BACKUP_DIR", &backups);
+        std::env::set_var("CHAOS_DATABASE_URL", format!("sqlite:{}", db.display()));
+        std::env::set_var("CHAOS_DAE_WORK_DIR", dir.join("dae"));
+
+        state.mark_database_replaced();
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/backups")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        std::env::remove_var("CHAOS_BACKUP_DIR");
+        std::env::remove_var("CHAOS_DATABASE_URL");
+        std::env::remove_var("CHAOS_DAE_WORK_DIR");
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["code"], "database_restart_required");
+        assert!(
+            std::fs::read_dir(&backups).unwrap().next().is_none(),
+            "no archive may be written from the stale inode"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

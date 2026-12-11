@@ -75,6 +75,13 @@ async fn put_dns(
     RequestLocale(locale): RequestLocale,
     Json(body): Json<DnsDocument>,
 ) -> Result<Json<DnsDocument>, ApiError> {
+    // `apply` renders `config.dae` from a *sequence* of independent reads
+    // (`list_dns_upstreams`, `list_dns_rules`, `dns.fallback`). Replacing those
+    // rows while a render is in flight let it observe the new upstream list with
+    // the old rule list, or a fallback that is not in the upstream block at all,
+    // and the render then references an upstream name dae cannot resolve. Take
+    // the same lock the render path takes so a write never straddles it.
+    let _runtime_guard = state.runtime_lock.lock().await;
     if body.upstreams.is_empty() {
         return Err(ApiError::bad_request("invalid_request", locale));
     }
@@ -148,4 +155,89 @@ async fn put_dns(
             .collect(),
         fallback,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use chaos_store::{connect, migrate};
+    use tower::ServiceExt;
+
+    use crate::auth::{auth_router, issue_token};
+
+    async fn test_app() -> (Router, AppState) {
+        let pool = connect("sqlite::memory:").await.unwrap();
+        migrate(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, created_at, role) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind("u1")
+        .bind("admin")
+        .bind("test-hash")
+        .bind("now")
+        .bind("admin")
+        .execute(&pool)
+        .await
+        .unwrap();
+        let state = AppState::new(pool, "test-secret-key-for-jwt-hs256".to_string());
+        let app = Router::new()
+            .nest("/api/v1/auth", auth_router())
+            .nest("/api/v1", dns_router())
+            .with_state(state.clone());
+        (app, state)
+    }
+
+    /// `PUT /dns` rewrites the upstream/rule/fallback set that `apply` reads in
+    /// three separate queries. Without the runtime lock a save can commit
+    /// between them and the resulting `config.dae` references an upstream that
+    /// no longer exists in the rendered `upstream {}` block.
+    #[tokio::test]
+    async fn put_dns_waits_for_the_runtime_lock() {
+        let (app, state) = test_app().await;
+        let token = issue_token("u1", "admin", &state.jwt_secret).unwrap();
+        let guard = state.runtime_lock.clone().lock_owned().await;
+
+        let request = Request::builder()
+            .method("PUT")
+            .uri("/api/v1/dns")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"upstreams":[{"name":"alidns","address":"https://dns.alidns.com/dns-query"}],"rules":[],"fallback":"alidns"}"#,
+            ))
+            .unwrap();
+        let pending = tokio::spawn(app.oneshot(request));
+        let too_early = tokio::time::timeout(std::time::Duration::from_millis(300), pending).await;
+        assert!(
+            too_early.is_err(),
+            "PUT /dns completed while the runtime lock was held"
+        );
+        drop(guard);
+    }
+
+    /// A save is refused when it would leave a rule pointing at an upstream that
+    /// is not in the same document; the renderer would otherwise emit a
+    /// dangling `-> name`.
+    #[tokio::test]
+    async fn put_dns_rejects_a_rule_for_an_unknown_upstream() {
+        let (app, state) = test_app().await;
+        let token = issue_token("u1", "admin", &state.jwt_secret).unwrap();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/v1/dns")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"upstreams":[{"name":"alidns","address":"https://dns.alidns.com/dns-query"}],"rules":[{"expression":"suffix: example.com","upstream":"gone"}],"fallback":"alidns"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    }
 }

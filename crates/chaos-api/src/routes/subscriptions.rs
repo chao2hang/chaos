@@ -354,6 +354,15 @@ pub(crate) async fn fetch_and_replace_nodes(
     let text = decode_subscription_body(&body);
     let links = parse_subscription_links(&text);
 
+    // Everything below mutates the node set the published plan and the source
+    // groups are built from, so it all runs under `runtime_lock`. The previous
+    // shape read the node set *before* taking the lock, which made the
+    // `ensure_removed_nodes_unreferenced` guard a check-then-act on a snapshot
+    // another request could already have replaced: a refresh could decide "no
+    // references" from a stale set and then delete nodes that a concurrent
+    // import had just put into a group.
+    let _runtime_guard = state.runtime_lock.lock().await;
+
     // Reuse IDs for unchanged links so a published plan does not lose all of its
     // members on every refresh.
     let existing = chaos_store::list_nodes(&state.pool).await?;
@@ -393,7 +402,6 @@ pub(crate) async fn fetch_and_replace_nodes(
         .filter(|node| node.subscription_id.as_deref() == Some(subscription_id))
         .map(|node| node.id)
         .collect();
-    let _runtime_guard = state.runtime_lock.lock().await;
     let new_node_ids: HashSet<String> = new_nodes
         .iter()
         .filter_map(|node| node.id.clone())

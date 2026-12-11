@@ -140,6 +140,10 @@ async fn put_network(
     RequestLocale(locale): RequestLocale,
     Json(body): Json<NetworkDocument>,
 ) -> Result<Json<NetworkDocument>, ApiError> {
+    // Same hazard as `PUT /dns`: the interface list is read while rendering
+    // `config.dae`, so a swap mid-render can put the old `wan_interface` into a
+    // config built from everything else that was already updated.
+    let _runtime_guard = state.runtime_lock.lock().await;
     let document = validate_put_document(body, locale)?;
     let raw = serde_json::to_string(&document)
         .map_err(|error| ApiError::internal_logged(locale, format!("encode network: {error}")))?;
@@ -338,6 +342,34 @@ mod tests {
     async fn json_body(res: axum::response::Response) -> serde_json::Value {
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    /// `PUT /network` feeds `config.dae`'s `global.wan_interface`, and `apply`
+    /// reads it while rendering. A save that lands mid-render must not straddle
+    /// it, so the handler has to take the same lock as the render path.
+    #[tokio::test]
+    async fn put_network_waits_for_the_runtime_lock() {
+        let (app, state) = test_app().await;
+        let token = issue_token("u1", "admin", &state.jwt_secret).unwrap();
+        let guard = state.runtime_lock.clone().lock_owned().await;
+
+        let request = Request::builder()
+            .method("PUT")
+            .uri("/api/v1/network")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"wan_interfaces":["eth0"],"lan_interfaces":[],"auto_config_kernel_parameter":true}"#,
+            ))
+            .unwrap();
+        let pending = tokio::spawn(app.oneshot(request));
+        let too_early = tokio::time::timeout(std::time::Duration::from_millis(300), pending).await;
+        assert!(
+            too_early.is_err(),
+            "PUT /network completed while the runtime lock was held"
+        );
+
+        drop(guard);
     }
 
     #[tokio::test]

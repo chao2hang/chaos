@@ -313,6 +313,14 @@ async fn apply_update(
     if !cfg!(target_os = "linux") || !systemd_available() {
         return Err(ApiError::bad_request("update_requires_systemd", locale));
     }
+    // The rollback path restores the pre-update database snapshot with
+    // `cp -a`. After `POST /backups/restore` that snapshot would be taken from
+    // the previous inode, i.e. the data the operator just replaced — a failed
+    // update would then silently undo a successful restore. Require the restart
+    // first, exactly like `apply`.
+    if state.database_replaced() {
+        return Err(ApiError::conflict("database_restart_required", locale));
+    }
 
     let _guard = state.update_lock.lock().await;
     let status = read_status().await;
@@ -812,6 +820,7 @@ fn read_dae_version() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tower::ServiceExt;
 
     #[test]
     fn parses_versions() {
@@ -940,6 +949,45 @@ mod tests {
             select_checksum(&assets).as_deref(),
             Some("https://example/sums")
         );
+    }
+
+    /// After `POST /backups/restore` the pre-update database snapshot would be
+    /// taken from the previous inode, so a failed update would `cp -a` the
+    /// pre-restore data back over the freshly restored database. Refuse until
+    /// the process has reconnected.
+    #[tokio::test]
+    async fn update_apply_after_a_restore_requires_a_restart() {
+        let pool = chaos_store::connect("sqlite::memory:").await.unwrap();
+        chaos_store::migrate(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, created_at, role) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind("u1")
+        .bind("admin")
+        .bind("test-hash")
+        .bind("now")
+        .bind("admin")
+        .execute(&pool)
+        .await
+        .unwrap();
+        let state = AppState::new(pool, "test-secret-key-for-jwt-hs256".to_string());
+        let token = crate::auth::issue_token("u1", "admin", &state.jwt_secret).unwrap();
+        state.mark_database_replaced();
+
+        let app = update_router().with_state(state);
+        let res = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/update/apply")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), axum::http::StatusCode::CONFLICT);
     }
 
     // ------------------------------------------------------------------

@@ -106,8 +106,20 @@ pub struct NewSubscriptionNode {
     pub address: Option<String>,
 }
 
-/// Delete existing nodes for `subscription_id` and insert `nodes` in one transaction.
-/// Also bumps subscription `updated_at` and sets `status`.
+/// Reconcile a subscription's node set in one transaction.
+///
+/// The old implementation deleted every node of the subscription and
+/// re-inserted the caller's list. Node ids are reused for unchanged links, so
+/// the published plan keeps working — but `group_members.node_id` and
+/// `latency_results.node_id` are `ON DELETE CASCADE`: the delete wiped every
+/// explicit group membership (and its weight) and every health result for the
+/// subscription on <em>every</em> refresh, including the 5-minute background
+/// one. The caller's `ensure_removed_nodes_unreferenced` guard only covers ids
+/// that disappear, so retained ids lost their membership silently.
+///
+/// Reconciliation keeps surviving rows in place: existing ids are updated in
+/// place, ids that are genuinely gone are deleted (their cascades are the
+/// intended cleanup and are guarded by the caller), new ids are inserted.
 pub async fn replace_subscription_nodes(
     pool: &SqlitePool,
     subscription_id: &str,
@@ -116,46 +128,90 @@ pub async fn replace_subscription_nodes(
 ) -> Result<Vec<Node>, sqlx::Error> {
     let mut tx: Transaction<'_, Sqlite> = pool.begin().await?;
 
-    sqlx::query("DELETE FROM nodes WHERE subscription_id = ?1")
+    let existing: Vec<(String, String, Option<String>)> =
+        sqlx::query_as("SELECT id, created_at, country_code FROM nodes WHERE subscription_id = ?1")
+            .bind(subscription_id)
+            .fetch_all(&mut *tx)
+            .await?;
+    let mut existing_by_id: std::collections::HashMap<String, (String, Option<String>)> = existing
+        .into_iter()
+        .map(|(id, created_at, country_code)| (id, (created_at, country_code)))
+        .collect();
+
+    let now = now_rfc3339();
+    // Reusing an id that belongs to a *different* subscription would silently
+    // reparent that node through `ON CONFLICT(id)`. The old code let the INSERT
+    // fail with a UNIQUE violation; keep that outcome explicit.
+    for n in nodes {
+        let Some(id) = n.id.as_deref() else { continue };
+        let owner: Option<(Option<String>,)> =
+            sqlx::query_as("SELECT subscription_id FROM nodes WHERE id = ?1")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some((owner,)) = owner {
+            if owner.as_deref() != Some(subscription_id) {
+                return Err(sqlx::Error::Protocol(format!(
+                    "node {id} belongs to another subscription"
+                )));
+            }
+        }
+    }
+    let mut created = Vec::with_capacity(nodes.len());
+    for n in nodes {
+        let id = n.id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
+        let (created_at, country_code) = existing_by_id
+            .remove(&id)
+            .unwrap_or_else(|| (now.clone(), None));
+
+        sqlx::query(
+            r#"
+            INSERT INTO nodes (id, name, tag, link, protocol, address, subscription_id, created_at, country_code)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            ON CONFLICT(id) DO UPDATE SET
+              name = excluded.name,
+              tag = excluded.tag,
+              link = excluded.link,
+              protocol = excluded.protocol,
+              address = excluded.address,
+              subscription_id = excluded.subscription_id
+            "#,
+        )
+        .bind(&id)
+        .bind(&n.name)
+        .bind(&n.tag)
+        .bind(&n.link)
+        .bind(&n.protocol)
+        .bind(&n.address)
         .bind(subscription_id)
+        .bind(&created_at)
+        .bind(&country_code)
         .execute(&mut *tx)
         .await?;
 
-    let mut created = Vec::with_capacity(nodes.len());
-    let created_at = now_rfc3339();
-
-    for n in nodes {
-        let node = Node {
-            id: n.id.clone().unwrap_or_else(|| Uuid::new_v4().to_string()),
+        created.push(Node {
+            id,
             name: n.name.clone(),
             tag: n.tag.clone(),
             link: n.link.clone(),
             protocol: n.protocol.clone(),
             address: n.address.clone(),
             subscription_id: Some(subscription_id.to_string()),
-            created_at: created_at.clone(),
-            country_code: None,
-        };
+            created_at,
+            country_code,
+        });
+    }
 
-        sqlx::query(
-            r#"
-            INSERT INTO nodes (id, name, tag, link, protocol, address, subscription_id, created_at, country_code)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-            "#,
-        )
-        .bind(&node.id)
-        .bind(&node.name)
-        .bind(&node.tag)
-        .bind(&node.link)
-        .bind(&node.protocol)
-        .bind(&node.address)
-        .bind(&node.subscription_id)
-        .bind(&node.created_at)
-        .bind(&node.country_code)
-        .execute(&mut *tx)
-        .await?;
-
-        created.push(node);
+    // Everything still in `existing_by_id` was removed upstream. Deleting it
+    // cascades `group_members`/`latency_results`, which is exactly the cleanup a
+    // removal should do — and the caller has already refused the refresh when a
+    // removed node is still referenced.
+    for (removed_id, _) in existing_by_id {
+        sqlx::query("DELETE FROM nodes WHERE id = ?1 AND subscription_id = ?2")
+            .bind(&removed_id)
+            .bind(subscription_id)
+            .execute(&mut *tx)
+            .await?;
     }
 
     let updated_at = now_rfc3339();
@@ -449,5 +505,147 @@ mod tests {
             list_nodes(&pool).await.unwrap().is_empty(),
             "nodes should cascade on subscription delete"
         );
+    }
+}
+
+#[cfg(test)]
+mod refresh_preserves_membership_tests {
+    use super::*;
+    use crate::{connect, list_all_group_members, list_group_members, list_nodes, migrate};
+
+    fn node(link: &str) -> NewSubscriptionNode {
+        NewSubscriptionNode {
+            id: Some("node-1".into()),
+            name: "n1".into(),
+            tag: Some("t".into()),
+            link: link.into(),
+            protocol: Some("trojan".into()),
+            address: Some("1.2.3.4:443".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_keeps_group_membership_and_latency_for_reused_ids() {
+        let pool = connect("sqlite::memory:").await.unwrap();
+        migrate(&pool).await.unwrap();
+
+        let sub = insert_subscription(&pool, Some("t"), "https://example.invalid/sub", "ok")
+            .await
+            .unwrap();
+        replace_subscription_nodes(&pool, &sub.id, "ok", &[node("trojan://u@1.2.3.4:443")])
+            .await
+            .unwrap();
+
+        let group = crate::insert_group(&pool, "home", "min_moving_avg", None, 0)
+            .await
+            .unwrap();
+        crate::add_group_member(&pool, &group.id, "node-1", 3)
+            .await
+            .unwrap();
+        crate::upsert_latency_result(
+            &pool,
+            "node-1",
+            Some(42),
+            true,
+            "2026-12-11T00:00:00Z",
+            None,
+        )
+        .await
+        .unwrap();
+
+        // Same link, same id: a refresh is supposed to be a no-op for membership.
+        replace_subscription_nodes(&pool, &sub.id, "ok", &[node("trojan://u@1.2.3.4:443")])
+            .await
+            .unwrap();
+
+        assert_eq!(list_nodes(&pool).await.unwrap().len(), 1);
+        let members = list_group_members(&pool, &group.id).await.unwrap();
+        assert_eq!(
+            members.len(),
+            1,
+            "group membership was cascaded away: {members:?}"
+        );
+        assert_eq!(members[0].weight, 3, "weight was lost");
+        assert_eq!(
+            crate::list_latency_results(&pool).await.unwrap().len(),
+            1,
+            "latency result was cascaded away"
+        );
+        assert_eq!(list_all_group_members(&pool).await.unwrap().len(), 1);
+    }
+
+    /// A node that really disappears upstream still cascades out of its groups:
+    /// reconciliation must not turn the cascade off, only stop applying it to
+    /// rows that were never deleted.
+    #[tokio::test]
+    async fn refresh_still_cascades_a_removed_node() {
+        let pool = connect("sqlite::memory:").await.unwrap();
+        migrate(&pool).await.unwrap();
+
+        let sub = insert_subscription(&pool, Some("t"), "https://example.invalid/sub", "ok")
+            .await
+            .unwrap();
+        replace_subscription_nodes(
+            &pool,
+            &sub.id,
+            "ok",
+            &[
+                node("trojan://u@1.2.3.4:443"),
+                NewSubscriptionNode {
+                    id: Some("node-2".into()),
+                    name: "n2".into(),
+                    tag: Some("t".into()),
+                    link: "trojan://u@5.6.7.8:443".into(),
+                    protocol: Some("trojan".into()),
+                    address: Some("5.6.7.8:443".into()),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        let group = crate::insert_group(&pool, "home", "min_moving_avg", None, 0)
+            .await
+            .unwrap();
+        crate::add_group_member(&pool, &group.id, "node-1", 1)
+            .await
+            .unwrap();
+        crate::add_group_member(&pool, &group.id, "node-2", 2)
+            .await
+            .unwrap();
+
+        // node-2 is gone from the upstream list.
+        replace_subscription_nodes(&pool, &sub.id, "ok", &[node("trojan://u@1.2.3.4:443")])
+            .await
+            .unwrap();
+
+        let members = list_group_members(&pool, &group.id).await.unwrap();
+        assert_eq!(members.len(), 1, "removed node must leave the group");
+        assert_eq!(members[0].node_id, "node-1");
+        assert_eq!(list_nodes(&pool).await.unwrap().len(), 1);
+    }
+
+    /// Reusing an id that belongs to another subscription would reparent that
+    /// node through `ON CONFLICT(id)`. The write must fail instead.
+    #[tokio::test]
+    async fn refresh_refuses_to_steal_another_subscriptions_node() {
+        let pool = connect("sqlite::memory:").await.unwrap();
+        migrate(&pool).await.unwrap();
+
+        let first = insert_subscription(&pool, Some("a"), "https://example.invalid/a", "ok")
+            .await
+            .unwrap();
+        let second = insert_subscription(&pool, Some("b"), "https://example.invalid/b", "ok")
+            .await
+            .unwrap();
+        replace_subscription_nodes(&pool, &first.id, "ok", &[node("trojan://u@1.2.3.4:443")])
+            .await
+            .unwrap();
+
+        let stolen = replace_subscription_nodes(&pool, &second.id, "ok", &[node("x")]).await;
+        assert!(stolen.is_err(), "id reuse across subscriptions must fail");
+
+        let nodes = list_nodes(&pool).await.unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].subscription_id.as_deref(), Some(first.id.as_str()));
     }
 }

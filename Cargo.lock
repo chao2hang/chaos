@@ -249,7 +249,7 @@ dependencies = [
 
 [[package]]
 name = "chaos-api"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "anyhow",
  "argon2",
@@ -281,7 +281,7 @@ dependencies = [
 
 [[package]]
 name = "chaos-core"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "base64",
  "futures",
@@ -296,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "chaos-dae"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "anyhow",
  "libc",
@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "chaos-i18n"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "once_cell",
  "serde_json",
@@ -314,7 +314,7 @@ dependencies = [
 
 [[package]]
 name = "chaos-store"
-version = "0.1.40"
+version = "0.1.41"
 dependencies = [
  "anyhow",
  "chrono",
