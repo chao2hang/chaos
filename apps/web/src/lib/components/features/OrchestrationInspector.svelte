@@ -527,7 +527,7 @@ function openMigrateDialog() {
 	}
 </script>
 
-<aside class="inspector" aria-label={t('flow.inspector.title')}>
+<aside id="flow-inspector" class="inspector" aria-label={t('flow.inspector.title')}>
 	<header class="panel-header">
 		<div>
 			<span>{t('flow.inspector.title')}</span>

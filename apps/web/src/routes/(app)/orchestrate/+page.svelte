@@ -13,6 +13,8 @@ import {
 			LayoutGrid,
 			ListFilter,
 			LockKeyhole,
+			PanelLeft,
+			PanelRight,
 			Play,
 			Plus,
 			RadioTower,
@@ -54,7 +56,6 @@ import {
 			serializeDomainList,
 			setEndTarget,
 			setRuleTarget,
-			snapshotDocument,
 			validateLocal
 		} from '$lib/orchestration';
 		import Button from '$lib/components/ui/Button.svelte';
@@ -74,7 +75,6 @@ import {
 		let flowNodes = $state.raw<OrchestrationNodeDto[]>([]);
 		let flowEdges = $state.raw<OrchestrationEdgeDto[]>([]);
 		let viewport = $state({ x: 0, y: 0, zoom: 0.85 });
-		let fitOnInit = $state(true);
 		let inventoryNodes = $state<NodeDto[]>([]);
 		let subscriptions = $state<SubscriptionDto[]>([]);
 		let groups = $state<GroupDto[]>([]);
@@ -98,7 +98,8 @@ import {
 		let lastHistoryKey = $state('');
 		let lastHistoryAt = $state(0);
 		let mobilePanel = $state<'canvas' | 'inspector'>('canvas');
-		let canvasSettled = $state(false);
+		let libraryOpen = $state(false);
+		let inspectorOpen = $state(true);
 		let needsRepublish = $state(false);
 		let validationToastSignature = '';
 	/**
@@ -113,14 +114,14 @@ import {
 	}
 
 	function currentSnapshot(): string {
-		return snapshotDocument(currentDocument());
+		const { nodes, edges } = sanitizeDocument(flowNodes, flowEdges, viewport);
+		return JSON.stringify({ nodes, edges });
 	}
 
 	function setDocument(document: OrchestrationDocument) {
 		const decorated = decorateDocument(document);
 		flowNodes = decorated.nodes;
 		flowEdges = decorated.edges;
-		viewport = { ...decorated.viewport };
 		selectedNodeId = null;
 		selectedEdgeId = null;
 	}
@@ -171,23 +172,9 @@ import {
 		pendingBefore = null;
 	}
 
-	function settleInitialCanvas() {
-		if (canvasSettled || typeof window === 'undefined') return;
-		requestAnimationFrame(() => {
-			requestAnimationFrame(() => {
-				if (canvasSettled) return;
-				fitOnInit = false;
-				savedSnapshot = currentSnapshot();
-				undoStack = [];
-				redoStack = [];
-				canvasSettled = true;
-			});
-		});
-	}
-
 	function restoreSnapshot(snapshot: string) {
-		const document = JSON.parse(snapshot) as OrchestrationDocument;
-		setDocument(document);
+		const graph = JSON.parse(snapshot) as Pick<OrchestrationDocument, 'nodes' | 'edges'>;
+		setDocument({ version: ORCHESTRATION_VERSION, ...graph, viewport });
 		pendingBefore = null;
 		lastHistoryKey = '';
 	}
@@ -237,6 +224,22 @@ import {
 			needsRepublish = document.needs_republish === true;
 			syncNeedsRepublishToast(needsRepublish);
 			setDocument(document);
+			viewport = { ...document.viewport };
+			if (viewport.zoom < 0.7) {
+				const firstRule = flowNodes
+					.filter((node) => node.type === 'rule')
+					.reduce<OrchestrationNodeDto | undefined>(
+						(first, node) => !first || node.position.y < first.position.y ? node : first,
+						undefined
+					);
+				const anchor = firstRule ?? flowNodes.find((node) => node.type === 'start');
+				const zoom = 0.85;
+				viewport = {
+					x: 48 - (anchor?.position.x ?? 0) * zoom,
+					y: 48 - (anchor?.position.y ?? 0) * zoom,
+					zoom
+				};
+			}
 			const requestedGroup = page.url.searchParams.get('group');
 			if (requestedGroup) {
 				const target = flowNodes.find(
@@ -249,9 +252,6 @@ import {
 							))
 				);
 				if (target) setTimeout(() => selectNode(target.id), 0);
-			}
-			if (typeof window !== 'undefined') {
-				fitOnInit = true;
 			}
 			savedSnapshot = currentSnapshot();
 			undoStack = [];
@@ -553,7 +553,7 @@ function migrateDomains(
 		selectedEdgeId = null;
 		flowNodes = flowNodes.map((node) => ({ ...node, selected: node.id === id }));
 		flowEdges = flowEdges.map((edge) => ({ ...edge, selected: false }));
-		if (typeof window !== 'undefined' && window.matchMedia('(max-width: 700px)').matches) {
+		if (window.matchMedia('(max-width: 980px)').matches) {
 			mobilePanel = 'inspector';
 		}
 	}
@@ -678,7 +678,7 @@ function migrateDomains(
 	);
 	const graphIssues = $derived(validation.issues.filter((issue) => issue.scope === 'graph'));
 	const runtimeIssues = $derived(validation.issues.filter((issue) => issue.scope === 'runtime'));
-	const dirty = $derived(loaded && canvasSettled && currentSnapshot() !== savedSnapshot);
+	const dirty = $derived(loaded && currentSnapshot() !== savedSnapshot);
 	const groupCount = $derived(flowNodes.filter((node) => node.type === 'node_group').length);
 	const ruleCount = $derived(flowNodes.filter((node) => node.type === 'rule').length);
 	const directNode = $derived(
@@ -768,8 +768,13 @@ function migrateDomains(
 					]}
 				/>
 			</div>
-			<div class:show-inspector={mobilePanel === 'inspector'} class="editor-shell">
-			<aside class="node-library" aria-label={t('flow.library.title')}>
+			<div
+				class="editor-shell"
+				class:library-open={libraryOpen}
+				class:inspector-open={inspectorOpen}
+				class:show-inspector={mobilePanel === 'inspector'}
+			>
+			<aside id="flow-node-library" class="node-library" aria-label={t('flow.library.title')}>
 				<header>
 					<span>{t('flow.library.title')}</span>
 					<strong>{t('flow.library.document')}</strong>
@@ -843,6 +848,9 @@ function migrateDomains(
 						<strong>{t('flow.canvas.summary', { rules: ruleCount, groups: groupCount })}</strong>
 					</div>
 					<div class="toolbar-actions">
+						<Button class="panel-toggle" variant={libraryOpen ? 'secondary' : 'ghost'} size="icon" icon={PanelLeft} aria-label={t('flow.library.title')} title={t('flow.library.title')} aria-expanded={libraryOpen} aria-controls="flow-node-library" onclick={() => (libraryOpen = !libraryOpen)} />
+						<Button class="panel-toggle inspector-toggle" variant={inspectorOpen ? 'secondary' : 'ghost'} size="icon" icon={PanelRight} aria-label={t('flow.inspector.title')} title={t('flow.inspector.title')} aria-expanded={inspectorOpen} aria-controls="flow-inspector" onclick={() => (inspectorOpen = !inspectorOpen)} />
+						<span class="toolbar-divider"></span>
 						<Button variant="ghost" size="icon" icon={Undo2} disabled={!undoStack.length || !!busy} aria-label={t('flow.undo')} title={t('flow.undo')} onclick={undo} />
 						<Button variant="ghost" size="icon" icon={Redo2} disabled={!redoStack.length || !!busy} aria-label={t('flow.redo')} title={t('flow.redo')} onclick={redo} />
 						<span class="toolbar-divider"></span>
@@ -878,13 +886,11 @@ function migrateDomains(
 						bind:nodes={flowNodes}
 						bind:edges={flowEdges}
 						bind:viewport
-						{fitOnInit}
 						bind:selectedNodeId
 						bind:selectedEdgeId
 						onaddnode={addNodeAt}
 						onconnectrequest={addConnection}
 						onselectnode={selectNode}
-						onready={settleInitialCanvas}
 						onbeforechange={beginCanvasChange}
 						onchange={finishCanvasChange}
 					/>
@@ -892,7 +898,7 @@ function migrateDomains(
 
 				<footer class="canvas-status">
 					<div><span class:active={dirty}></span>{dirty ? t('common.unsavedChanges') : t('flow.draftSavedState')}</div>
-					<div>{validation.issues.length ? t('flow.issueCount', { count: validation.issues.length }) : t('flow.validationPassed')}</div>
+					<div class="canvas-hint">{validation.issues.length ? t('flow.issueCount', { count: validation.issues.length }) : t('flow.canvas.gestures')}</div>
 					<div>ZOOM {Math.round(viewport.zoom * 100)}%</div>
 				</footer>
 			</section>
@@ -957,9 +963,12 @@ onupdaterule={updateRule}
 	}
 
 		.editor-shell {
+			--library-width: 0rem;
+			--inspector-width: 0rem;
 			display: grid;
-			grid-template-columns: 13.5rem minmax(30rem, 1fr) 20rem;
+			grid-template-columns: var(--library-width) minmax(0, 1fr) var(--inspector-width);
 			grid-template-rows: minmax(0, 1fr);
+			grid-template-areas: 'library canvas inspector';
 			/* Consume remaining AppPage height; do not use 100vh magic offsets. */
 			flex: 1 1 0;
 			min-height: 0;
@@ -969,9 +978,18 @@ onupdaterule={updateRule}
 			overflow: hidden;
 		}
 
+	.editor-shell.library-open { --library-width: 12rem; }
+	.editor-shell.inspector-open { --inspector-width: clamp(15rem, 21vw, 20rem); }
+
+	.editor-shell:not(.library-open) .node-library { display: none; }
+	.editor-shell :global(.inspector) { grid-area: inspector; overscroll-behavior: contain; }
+	.editor-shell:not(.inspector-open) :global(.inspector) { display: none; }
+
 	.mobile-panel-switch { display: none; }
 
 	.node-library {
+		grid-area: library;
+		overscroll-behavior: contain;
 		display: flex;
 		min-width: 0;
 		min-height: 0;
@@ -1128,10 +1146,11 @@ onupdaterule={updateRule}
 	}
 
 	.canvas-column {
-		display: grid;
+		grid-area: canvas;
+		display: flex;
+		flex-direction: column;
 		min-width: 0;
 		min-height: 0;
-		grid-template-rows: 4rem minmax(0, 1fr) 2.2rem;
 	}
 
 	.canvas-toolbar,
@@ -1140,13 +1159,18 @@ onupdaterule={updateRule}
 		align-items: center;
 		justify-content: space-between;
 		gap: var(--space-3);
+		flex-shrink: 0;
 		padding: 0 var(--space-3);
 		background: var(--surface);
 	}
 
-		.canvas-toolbar {
-			border-bottom: 1px solid var(--line);
-		}
+	.canvas-toolbar {
+		flex-wrap: wrap;
+		gap: var(--space-1) var(--space-3);
+		min-height: 3.25rem;
+		padding-block: var(--space-1);
+		border-bottom: 1px solid var(--line);
+	}
 
 	.canvas-meta span,
 	.canvas-meta strong {
@@ -1180,6 +1204,7 @@ onupdaterule={updateRule}
 	}
 
 	.canvas-body {
+		flex: 1 1 0;
 		min-width: 0;
 		min-height: 0;
 	}
@@ -1233,6 +1258,7 @@ onupdaterule={updateRule}
 	}
 
 	.canvas-status {
+		min-height: 2.1rem;
 		border-top: 1px solid var(--line);
 		color: var(--ink-muted);
 		font-family: var(--font-mono);
@@ -1257,35 +1283,25 @@ onupdaterule={updateRule}
 		background: var(--ink);
 	}
 
-	@media (max-width: 1160px) {
-		.editor-shell {
-			grid-template-columns: 12rem minmax(27rem, 1fr) 18rem;
-		}
-	}
-
 	@media (max-width: 980px) {
+		.mobile-panel-switch { display: block; }
+		.mobile-panel-switch :global(.segments) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
 		.editor-shell {
-			grid-template-columns: 11.5rem minmax(0, 1fr);
-			flex: 0 0 auto;
-			height: auto;
-			min-height: 42rem;
+			grid-template-areas: 'library canvas';
+			grid-template-columns: var(--library-width) minmax(0, 1fr);
+			flex: 1 0 auto;
+			height: clamp(25rem, 69dvh, 48rem);
 		}
 
-			.editor-shell :global(.inspector) {
-				grid-column: 1 / -1;
-				max-height: 34rem;
-				border-top: 1px solid var(--line);
-				border-left: 0;
-			}
-
-		.canvas-column {
-			height: 42rem;
-		}
+		.editor-shell:not(.show-inspector) :global(.inspector) { display: none; }
+		.editor-shell.show-inspector { grid-template-areas: 'inspector'; grid-template-columns: minmax(0, 1fr); }
+		.editor-shell.show-inspector .node-library,
+		.editor-shell.show-inspector .canvas-column { display: none; }
+		.editor-shell.show-inspector :global(.inspector) { display: flex; border-left: 0; }
+		.toolbar-actions :global(.inspector-toggle) { display: none; }
 	}
 
 	@media (max-width: 700px) {
-		.mobile-panel-switch { display: block; }
-		.mobile-panel-switch :global(.segments) { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: 100%; }
 		.runtime-state {
 			order: 10;
 			width: 100%;
@@ -1293,46 +1309,10 @@ onupdaterule={updateRule}
 			border-left: 0;
 		}
 
-		.editor-shell {
-			display: block;
-			border-inline: 0;
-			border-radius: 0;
-		}
-
-		.editor-shell:not(.show-inspector) :global(.inspector) { display: none; }
-		.editor-shell.show-inspector .canvas-column { display: none; }
-		.editor-shell.show-inspector :global(.inspector) { display: flex; max-height: min(44rem, 72vh); border-top: 0; }
-
-			.node-library {
-				border-right: 0;
-				border-bottom: 1px solid var(--line);
-			}
-
-		.node-library > header,
-		.resource-summary,
-		.node-library > footer {
-			display: none;
-		}
-
-		.node-library .library-section {
-			border-bottom: 0;
-		}
-
-		.node-library .fixed-section {
-			display: none;
-		}
-
-		.palette-list {
-			display: grid;
-			grid-template-columns: repeat(2, minmax(0, 1fr));
-		}
-
-		.canvas-column {
-			height: 38rem;
-		}
-
-		.canvas-status > div:nth-child(2) {
-			display: none;
-		}
+		.editor-shell { grid-template-areas: 'canvas'; grid-template-columns: minmax(0, 1fr); }
+		.editor-shell .node-library,
+		.toolbar-actions :global(.panel-toggle),
+		.toolbar-actions .toolbar-divider:first-of-type,
+		.canvas-hint { display: none; }
 	}
 </style>

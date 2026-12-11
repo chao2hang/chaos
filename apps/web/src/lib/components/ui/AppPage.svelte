@@ -26,11 +26,9 @@
 
 	.app-page.editor {
 		width: 100%;
-		max-width: var(--editor-max-width);
-		/* Fill remaining content height; 0 basis avoids min-content blowout. */
-		flex: 1 1 0;
-		min-height: 0;
-		overflow: hidden;
+		flex: 1 0 0;
+		min-height: 35rem;
+		gap: var(--space-4);
 	}
 
 	/* Below the 3-column editor, shell height is content-driven — let .content scroll. */

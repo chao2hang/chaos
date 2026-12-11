@@ -28,26 +28,22 @@
 		nodes = $bindable(),
 		edges = $bindable(),
 		viewport = $bindable(),
-		fitOnInit = true,
 		selectedNodeId = $bindable(null),
 		selectedEdgeId = $bindable(null),
 		onaddnode,
 		onconnectrequest,
 		onselectnode,
-		onready,
 		onchange,
 		onbeforechange
 	}: {
 		nodes: OrchestrationNodeDto[];
 		edges: OrchestrationEdgeDto[];
 		viewport: Viewport;
-		fitOnInit?: boolean;
 		selectedNodeId: string | null;
 		selectedEdgeId: string | null;
 		onaddnode: (kind: 'rule' | 'node_group', position: { x: number; y: number }) => void;
 		onconnectrequest?: (connection: Connection) => void;
 		onselectnode?: (nodeId: string) => void;
-		onready?: () => void;
 		onchange?: () => void;
 		onbeforechange?: () => void;
 	} = $props();
@@ -112,9 +108,13 @@
 		bind:viewport
 		{nodeTypes}
 		{colorMode}
-		minZoom={0.3}
+		minZoom={0.1}
 		maxZoom={1.6}
-		fitView={fitOnInit}
+		ariaLabelConfig={{
+			'controls.fitView.ariaLabel': t('flow.canvas.fitAll'),
+			'controls.zoomIn.ariaLabel': t('flow.canvas.zoomIn'),
+			'controls.zoomOut.ariaLabel': t('flow.canvas.zoomOut')
+		}}
 		snapGrid={[20, 20]}
 		connectionRadius={28}
 		connectionLineStyle={connectionLineStyle}
@@ -150,16 +150,16 @@
 		selectionKey="Shift"
 		multiSelectionKey="Control"
 		panOnDrag={true}
-		panOnScroll={false}
-		zoomOnScroll={true}
+		panOnScroll={true}
+		panOnScrollSpeed={1}
+		zoomOnScroll={false}
 		zoomOnPinch={true}
+		zoomActivationKey={['Control', 'Meta']}
 		zoomOnDoubleClick={false}
 		preventScrolling={true}
-		oninit={onready}
-		fitViewOptions={{ padding: 0.18, minZoom: 0.25, maxZoom: 1 }}
 	>
 		<Background variant={BackgroundVariant.Dots} gap={20} size={1} patternColor={patternColor} />
-		<Controls position="bottom-left" showLock={false} />
+		<Controls position="bottom-left" showLock={false} fitViewOptions={{ padding: 0.15, maxZoom: 1 }} />
 		<OrchestrationMiniMap />
 	</SvelteFlow>
 </div>
@@ -272,10 +272,6 @@
 	}
 
 	@media (max-width: 760px) {
-		.flow-canvas {
-			height: 34rem;
-		}
-
 		.flow-canvas :global(.svelte-flow__minimap) {
 			width: 7.5rem !important;
 			height: 5rem !important;
