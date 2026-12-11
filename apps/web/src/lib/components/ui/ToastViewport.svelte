@@ -55,7 +55,7 @@
 	});
 </script>
 
-<section class="toast-viewport" aria-label="Notifications">
+<section class="toast-viewport" aria-label={t('common.notifications')}>
 	{#each toast.items as item (item.id)}
 		{@const Icon = icons[item.tone]}
 		<article class="toast toast--{item.tone}" role={item.tone === 'error' ? 'alert' : 'status'}>

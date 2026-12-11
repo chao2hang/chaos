@@ -1,5 +1,6 @@
 <script lang="ts">
 	import { Check, ChevronDown, Search, X } from '@lucide/svelte';
+	import { t } from '$lib/i18n.svelte';
 
 	export type MultiSelectOption = {
 		value: string;
@@ -10,10 +11,10 @@
 	let {
 		values = [],
 		options,
-		label = 'Select',
-		placeholder = 'Select…',
-		searchPlaceholder = 'Search…',
-		emptyLabel = 'No results',
+		label = t('common.select'),
+		placeholder = t('common.selectPlaceholder'),
+		searchPlaceholder = t('common.searchPlaceholder'),
+		emptyLabel = t('common.noSearchResults'),
 		disabled = false,
 		id = undefined,
 		onChange
@@ -124,7 +125,7 @@
 								type="button"
 								class="chip-remove"
 								disabled={disabled}
-								aria-label={`Remove ${option.label}`}
+								aria-label={t('common.removeOption', { label: option.label })}
 								onclick={() => remove(option.value)}
 							>
 								<X size={11} strokeWidth={2} aria-hidden="true" />
@@ -142,7 +143,7 @@
 					type="button"
 					class="icon-btn"
 					disabled={disabled}
-					aria-label="Clear"
+					aria-label={t('common.clear')}
 					onclick={clearAll}
 				>
 					<X size={13} strokeWidth={1.8} aria-hidden="true" />

@@ -874,5 +874,10 @@
   "error.update_version_not_found": "最新 Release 中未找到请求的版本。",
   "error.update_not_available": "没有可用的新版本。",
   "error.update_asset_not_found": "没有找到适用于当前架构的安装包。",
-  "error.pageNotFound": "你访问的页面不存在。"
+  "error.pageNotFound": "你访问的页面不存在。",
+  "common.notifications": "通知",
+  "common.removeOption": "移除 {label}",
+  "common.select": "选择",
+  "common.searchPlaceholder": "搜索…",
+  "common.selectPlaceholder": "选择…"
 }
