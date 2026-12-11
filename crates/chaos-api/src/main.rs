@@ -220,14 +220,41 @@ async fn serve_web_ui(web_dir: PathBuf, req: Request<Body>) -> Response {
         return StatusCode::NOT_FOUND.into_response();
     }
 
+    // SvelteKit's default is `trailingSlash: 'never'`, and the prerendered
+    // files reference their assets relative (`./_app/...`), so serving
+    // `dashboard.html` at `/dashboard/` makes the browser look for
+    // `/dashboard/_app/...` and 404 the entire bundle. Redirect instead of
+    // serving, or a pasted `/nodes/` link dies on a blank page.
+    if path.len() > 1 && path.ends_with('/') {
+        let trimmed = path.trim_end_matches('/');
+        if web_dir
+            .join(format!("{}.html", trimmed.trim_start_matches('/')))
+            .is_file()
+        {
+            let query = req
+                .uri()
+                .query()
+                .map(|q| format!("?{q}"))
+                .unwrap_or_default();
+            let location = format!("{trimmed}{query}");
+            return Response::builder()
+                .status(StatusCode::PERMANENT_REDIRECT)
+                .header(axum::http::header::LOCATION, location)
+                .header(axum::http::header::CACHE_CONTROL, "public, max-age=300")
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+    }
+
     // Extensionless app routes: try sibling `.html` first (adapter-static prerender).
-    if path != "/"
-        && !path.ends_with('/')
-        && !Path::new(&path)
+    let route_path = path.clone();
+    if route_path != "/"
+        && !route_path.ends_with('/')
+        && !Path::new(&route_path)
             .extension()
             .is_some_and(|ext| !ext.is_empty())
     {
-        let html_uri = format!("{path}.html");
+        let html_uri = format!("{route_path}.html");
         if let Ok(uri) = html_uri.parse::<Uri>() {
             let mut html_req = Request::builder()
                 .method(req.method().clone())
@@ -242,7 +269,7 @@ async fn serve_web_ui(web_dir: PathBuf, req: Request<Body>) -> Response {
                 .await
                 .unwrap_or_else(|never| match never {});
             if res.status() != StatusCode::NOT_FOUND {
-                let served = format!("{path}.html");
+                let served = format!("{route_path}.html");
                 return with_static_cache(&served, res.into_response());
             }
         }
@@ -268,14 +295,22 @@ async fn serve_web_ui(web_dir: PathBuf, req: Request<Body>) -> Response {
         return StatusCode::NOT_FOUND.into_response();
     }
 
-    // SPA fallback shell
+    // SPA fallback shell.
+    //
+    // Every app route is prerendered to its own `.html` (13 of them), so a path
+    // that reaches here has no page behind it: serve the shell anyway so the
+    // client router can render the localized error page, but say 404. Returning
+    // 200 made `/favicon.ico` and any typo look like a healthy page to uptime
+    // checks and crawlers.
     if index.is_file() {
         let file = ServeFile::new(index);
         let res = file
             .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
             .await
             .unwrap_or_else(|never| match never {});
-        return with_static_cache("/", res.into_response());
+        let mut response = with_static_cache("/", res.into_response());
+        *response.status_mut() = StatusCode::NOT_FOUND;
+        return response;
     }
 
     StatusCode::NOT_FOUND.into_response()
@@ -455,10 +490,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_client_route_still_gets_the_shell() {
+    async fn trailing_slash_redirects_to_the_prerendered_page() {
+        // Serving `dashboard.html` at `/dashboard/` breaks every relative
+        // `./_app/...` asset URL in it (the browser requests
+        // `/dashboard/_app/...`), so the request must be redirected before the
+        // build output is ever handed over.
+        let dir = web_dir("trailing-slash");
+        let req = Request::builder()
+            .uri("/dashboard/")
+            .body(Body::empty())
+            .unwrap();
+        let res = serve_web_ui(dir.clone(), req).await;
+        assert_eq!(res.status(), StatusCode::PERMANENT_REDIRECT);
+        assert_eq!(
+            res.headers().get(axum::http::header::LOCATION).unwrap(),
+            "/dashboard"
+        );
+
+        let req = Request::builder()
+            .uri("/dashboard/?x=1")
+            .body(Body::empty())
+            .unwrap();
+        let res = serve_web_ui(dir, req).await;
+        assert_eq!(
+            res.headers().get(axum::http::header::LOCATION).unwrap(),
+            "/dashboard?x=1"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_client_route_gets_the_shell_but_says_404() {
+        // The shell has to reach the browser so the client router can render the
+        // localized error page, but the status must not claim success: uptime
+        // checks and crawlers read the status, not the React tree.
         let dir = web_dir("client-route");
         let (status, _, body) = get(&dir, "/definitely-not-a-page").await;
-        assert_eq!(status, StatusCode::OK);
+        assert_eq!(status, StatusCode::NOT_FOUND);
         assert!(body.contains("shell"));
     }
 }
