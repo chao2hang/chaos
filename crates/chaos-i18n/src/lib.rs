@@ -204,4 +204,17 @@ mod tests {
             }
         }
     }
+
+    /// Two catalogs, two places to forget a key. A key that exists on only one
+    /// side renders as the raw `flow.planIssue.some_code` string in the UI, so
+    /// parity is a hard requirement, not a style preference.
+    #[test]
+    fn catalogs_have_identical_keys() {
+        for key in EN.keys() {
+            assert!(ZH_CN.contains_key(key), "zh-CN missing {key}");
+        }
+        for key in ZH_CN.keys() {
+            assert!(EN.contains_key(key), "en missing {key}");
+        }
+    }
 }

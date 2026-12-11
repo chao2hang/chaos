@@ -2144,6 +2144,27 @@ mod tests {
         assert_eq!(err.code, "invalid_probe");
     }
 
+    /// Every `code` the plan/publish warnings can carry must exist in both
+    /// catalogs: the UI renders `t('flow.planIssue.' + code)` and silently
+    /// falls back to the raw key when the entry is missing.
+    #[test]
+    fn plan_issue_codes_are_localized() {
+        for code in [
+            "fallback_proxies_private_destinations",
+            "group_source_empty",
+            "group_all_members_dead",
+            "group_all_members_dead_unused",
+            "group_no_redundancy",
+            "group_health_unknown",
+            "source_missing",
+        ] {
+            let key = format!("flow.planIssue.{code}");
+            for locale in [Locale::En, Locale::ZhCn] {
+                assert_ne!(chaos_i18n::t(locale, &key), key, "{key} missing");
+            }
+        }
+    }
+
     /// An empty array is not a graph. `{"nodes":[]}` used to pass the guard,
     /// normalize into the start/end/direct skeleton, and publish "everything
     /// goes direct" over a working config (`PUT /orchestration` blanked the
