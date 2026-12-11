@@ -14,6 +14,14 @@
 	}>();
 </script>
 
+<!-- Every route rendered the same `<title>chaos</title>`, so tabs, history and
+     bookmarks were indistinguishable and a background tab gave no hint of what
+     it was. PageHeader is on all ten app pages, which makes it the one place
+     that knows the current screen's name. -->
+<svelte:head>
+	<title>{title ? `${title} · chaos` : 'chaos'}</title>
+</svelte:head>
+
 <header class="page-header">
 	<div class="copy">
 		{#if meta}<p class="meta">{meta}</p>{/if}
