@@ -115,10 +115,10 @@
 		position: relative;
 		z-index: 1;
 		width: min(28rem, 100%);
-		border: 1px solid var(--ink);
-		border-radius: var(--radius-lg);
-		background: var(--surface);
-		box-shadow: var(--shadow-float);
+		border: 1px solid var(--window-stroke);
+		border-radius: var(--radius-window);
+		background: var(--surface-raised);
+		box-shadow: var(--shadow-float), var(--highlight-top);
 	}
 
 	header {
@@ -133,9 +133,10 @@
 		place-items: center;
 		width: 2rem;
 		height: 2rem;
-		border: 1px solid var(--ink);
+		border: 1px solid color-mix(in srgb, var(--bad) 35%, var(--line));
 		border-radius: var(--radius-md);
 		background: var(--danger-surface);
+		color: var(--bad);
 	}
 
 	h2 {

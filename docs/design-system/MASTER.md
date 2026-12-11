@@ -6,48 +6,57 @@
 
 ## Direction
 
-chaos is an operational control plane. The interface is quiet, compact, and explicit.
+chaos is an operational control plane. The interface is a command window floating in a dark red dusk.
 
-- True white canvas, near-black text, and neutral grays only.
-- No brand accent color, glow, decorative gradient, glass effect, or floating card grid.
-- Borders and spacing establish hierarchy. Shadows are reserved for modal layers and the mobile drawer.
-- System UI typography is used for reading speed. Monospace is limited to identifiers, paths, addresses, and expressions.
+- Dark mode is a window (`#111217`) over a near-black wallpaper with a visible red-dusk gradient; light mode is a warm paper canvas with the same red signal.
+- Red (`--accent`) is light and signal only: focus rings, the active-route bar, live and negative states. Never a large fill.
+- Borders are hairlines (`--window-stroke`, `--line`) plus a 1px top highlight (`--highlight-top`) on floating surfaces. Shadows are reserved for modal layers, toasts, and the mobile drawer.
+- Radius: 6px tags and keycaps, 9px controls and rows, 12px panels, 18px modal windows.
+- System UI typography is used for reading speed. Monospace is limited to identifiers, paths, addresses, keys, and numbers.
 - Status is never communicated by color alone. Every state has an icon and text.
-- Radius is capped at 6px. Repeated data rows may be framed; page sections are not decorative cards.
 - Controls remain stable in size during hover, loading, validation, and localization.
 
 ## Tokens
 
-| Role | Token | Value |
-|---|---|---|
-| Canvas | `--canvas` | `#ffffff` |
-| Surface | `--surface` | `#ffffff` |
-| Subtle surface | `--surface-subtle` | `#f5f5f5` |
-| Hover surface | `--surface-hover` | `#eeeeee` |
-| Inverse surface | `--surface-inverse` | `#111111` |
-| Primary text | `--ink` | `#111111` |
-| Muted text | `--ink-muted` | `#5f5f5f` |
-| Faint text | `--ink-faint` | `#858585` |
-| Border | `--line` | `#dddddd` |
-| Strong border | `--line-strong` | `#a8a8a8` |
-| Focus | `--focus` | `#111111` |
-| Small radius | `--radius-sm` | `3px` |
-| Default radius | `--radius-md` | `5px` |
-| Maximum radius | `--radius-lg` | `6px` |
-| Sidebar | `--sidebar-width` | `15rem` |
-| Content limit | `--content-width` | `76rem` |
+| Role | Token | Light | Dark |
+|---|---|---|---|
+| Canvas / wallpaper | `--canvas` | `#f5f2f0` | `#08090b` |
+| Window surface | `--surface` | `#ffffff` | `#111217` |
+| Raised surface | `--surface-raised` | `#ffffff` | `#1b1c1e` |
+| Subtle surface | `--surface-subtle` | `#f1edeb` | `#18191a` |
+| Hover surface | `--surface-hover` | `#e9e4e1` | `#1e2023` |
+| Selected row | `--surface-selected` | `rgba(23,24,26,.06)` | `rgba(255,255,255,.07)` |
+| Inverse surface | `--surface-inverse` | `#17181a` | `#e9eaec` |
+| Primary text | `--ink` | `#17181a` | `#f4f4f6` |
+| Muted text | `--ink-muted` | `#5c5f63` | `#b2b6ba` |
+| Faint text | `--ink-faint` | `#8a8d91` | `#7c8084` |
+| Border | `--line` | `#e4dfdc` | `#242728` |
+| Strong border | `--line-strong` | `#b8b2ae` | `#3a3d40` |
+| Window outline | `--window-stroke` | `rgba(142,140,144,.34)` | `rgba(142,140,144,.2)` |
+| Accent (signal) | `--accent` | `#d33f44` | `#ff6363` |
+| Accent soft | `--accent-soft` | `rgba(211,63,68,.12)` | `rgba(255,99,99,.14)` |
+| Focus | `--focus` | `var(--accent)` | `var(--accent)` |
+| Positive | `--ok` | `#2f7d55` | `#59d499` |
+| Warning | `--warn` | `#96620a` | `#ffc533` |
+| Negative | `--bad` | `#c0392f` | `#ff6363` |
+| Small radius | `--radius-sm` | `6px` | `6px` |
+| Default radius | `--radius-md` | `9px` | `9px` |
+| Panel radius | `--radius-lg` | `12px` | `12px` |
+| Window radius | `--radius-window` | `18px` | `18px` |
+| Sidebar | `--sidebar-width` | `15rem` | `15rem` |
+| Content limit | `--content-width` | `76rem` | `76rem` |
 
 Spacing follows a 4px base through `--space-1` to `--space-12`.
 
 ## Typography
 
-- UI: system sans stack from `--font-ui`.
-- Technical data: system monospace stack from `--font-mono`.
-- Page title: 1.65rem / 720 weight.
-- Section title: 0.9rem / 690 weight.
+- UI: system sans stack from `--font-ui` (adds PingFang SC for CJK).
+- Technical data: monospace stack from `--font-mono`; keys and numbers use tabular figures.
+- Page title: 1.6rem / 700 weight / -0.02em tracking.
+- Section title: 0.88rem / 650 weight.
 - Control text: 0.8rem / 650 weight.
-- Labels: 0.68-0.75rem / 650 weight.
-- Letter spacing is zero. Uppercase is restricted to short navigation and technical labels.
+- Labels: 0.66-0.75rem / 650 weight.
+- Letter spacing is otherwise zero. Uppercase is restricted to short navigation and technical labels.
 
 ## Layout
 
@@ -152,12 +161,13 @@ The topology canvas is a read-only verification surface. It supports pan and zoo
 ## Accessibility
 
 - Every icon-only control has an `aria-label` and `title`.
-- Focus uses a visible 2px near-black outline.
+- Focus uses a visible 2px accent outline; inputs add a soft accent ring.
 - Interactive targets are at least 30px high; primary controls are at least 36px high.
 - Status includes text and an icon, never color alone.
 - Modal layers support Escape and backdrop cancellation when not busy.
 - `prefers-reduced-motion` reduces animation and transition durations.
 - Contrast must meet WCAG AA for normal text.
+- A single `--ambient` layer carries the red-dusk wallpaper; it stays behind the shell and must never reduce text contrast.
 
 ## Verification
 
@@ -168,4 +178,4 @@ Before handoff:
 - Verify 1440px, 1024px, 768px, and 375px viewports.
 - Exercise login/setup, resource import, row refresh/test, delete confirmation, draft discard, orchestration save, and save-and-apply.
 - Check for untranslated keys, horizontal overflow, clipped labels, and controls that resize during loading.
-- Scan source colors: only neutral grayscale values are allowed.
+- Scan source: colors come from tokens in `apps/web/src/app.css`; no new literal colors in components.

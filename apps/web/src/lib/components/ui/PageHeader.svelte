@@ -39,7 +39,7 @@
 		flex-shrink: 0;
 		gap: var(--space-6);
 		padding-bottom: var(--space-5);
-		border-bottom: 1px solid var(--line-strong);
+		border-bottom: 1px solid var(--window-stroke);
 	}
 
 	.copy {
@@ -48,25 +48,25 @@
 
 	.meta {
 		margin: 0 0 var(--space-2);
-		color: var(--ink-muted);
+		color: var(--ink-faint);
 		font-family: var(--font-mono);
-		font-size: 0.68rem;
+		font-size: 0.66rem;
 		text-transform: uppercase;
 	}
 
 	h1 {
 		margin: 0;
-		font-size: 1.65rem;
-		font-weight: 720;
-		line-height: 1.15;
-		letter-spacing: 0;
+		font-size: 1.6rem;
+		font-weight: 700;
+		line-height: 1.12;
+		letter-spacing: -0.02em;
 	}
 
 	.description {
 		max-width: 44rem;
 		margin: var(--space-2) 0 0;
 		color: var(--ink-muted);
-		font-size: 0.9rem;
+		font-size: 0.88rem;
 	}
 
 	.header-actions {

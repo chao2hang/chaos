@@ -32,21 +32,36 @@
 		align-items: start;
 		gap: var(--space-2);
 		padding: 0.7rem 0.8rem;
-		border: 1px solid var(--line-strong);
+		border: 1px solid var(--line);
 		border-radius: var(--radius-md);
 		background: var(--surface-subtle);
 		color: var(--ink);
 		font-size: 0.82rem;
+		box-shadow: var(--highlight-top);
+	}
+
+	.notice :global(svg) {
+		flex: 0 0 auto;
+		margin-top: 0.1rem;
+		color: var(--ink-faint);
 	}
 
 	.success {
-		border-color: var(--ink);
-		background: var(--surface);
+		border-color: color-mix(in srgb, var(--ok) 38%, var(--line));
+		background: color-mix(in srgb, var(--ok) 8%, var(--surface));
+	}
+
+	.success :global(svg) {
+		color: var(--ok);
 	}
 
 	.error {
-		border-color: var(--ink);
+		border-color: color-mix(in srgb, var(--bad) 38%, var(--line));
 		background: var(--danger-surface);
+	}
+
+	.error :global(svg) {
+		color: var(--bad);
 	}
 
 	p {

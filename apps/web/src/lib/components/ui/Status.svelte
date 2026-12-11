@@ -33,15 +33,20 @@
 		white-space: nowrap;
 	}
 
-	.neutral,
-	.warning {
+	.neutral {
 		color: var(--ink-muted);
 	}
 
+	.positive {
+		color: var(--ok);
+	}
+
+	.warning {
+		color: var(--warn);
+	}
+
 	.negative {
-		text-decoration: underline;
-		text-decoration-style: dotted;
-		text-underline-offset: 0.2em;
+		color: var(--bad);
 	}
 
 	.sm {

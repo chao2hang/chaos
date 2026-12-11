@@ -506,7 +506,8 @@ async function onReload() {
 	}
 
 	.status-dot--on {
-		background: #4f8a58;
+		background: var(--ok);
+		box-shadow: 0 0 0 4px var(--surface-subtle), 0 0 12px color-mix(in srgb, var(--ok) 55%, transparent);
 	}
 
 	.status-card__actions {

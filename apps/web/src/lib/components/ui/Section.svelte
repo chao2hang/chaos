@@ -36,9 +36,10 @@
 <style>
 	.section {
 		min-width: 0;
-		border: 1px solid var(--line);
+		border: 1px solid var(--window-stroke);
 		border-radius: var(--radius-lg);
 		background: var(--surface);
+		box-shadow: var(--highlight-top);
 	}
 
 	header {
@@ -55,8 +56,8 @@
 		align-items: center;
 		gap: var(--space-2);
 		margin: 0;
-		font-size: 0.9rem;
-		font-weight: 690;
+		font-size: 0.88rem;
+		font-weight: 650;
 		line-height: 1.3;
 	}
 
@@ -67,11 +68,12 @@
 		min-width: 1.35rem;
 		height: 1.2rem;
 		padding: 0 0.32rem;
-		border-radius: 999px;
+		border: 1px solid var(--line);
+		border-radius: var(--radius-sm);
 		background: var(--surface-subtle);
 		color: var(--ink-muted);
 		font-family: var(--font-mono);
-		font-size: 0.65rem;
+		font-size: 0.63rem;
 		font-weight: 600;
 	}
 

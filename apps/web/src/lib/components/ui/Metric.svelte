@@ -16,7 +16,7 @@
 	const Icon = $derived(tone === 'positive' ? ArrowUpRight : tone === 'negative' ? ArrowDownRight : Minus);
 </script>
 
-<div class="metric">
+<div class="metric {tone}">
 	<div class="metric-head">
 		<span>{label}</span>
 		<Icon size={14} strokeWidth={1.8} aria-hidden="true" />
@@ -60,6 +60,14 @@
 		margin: var(--space-2) 0 0;
 		color: var(--ink-faint);
 		font-size: 0.7rem;
+	}
+
+	.metric.positive :global(svg) {
+		color: var(--ok);
+	}
+
+	.metric.negative :global(svg) {
+		color: var(--bad);
 	}
 
 	@media (max-width: 680px) {

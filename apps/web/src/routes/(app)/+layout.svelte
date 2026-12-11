@@ -112,6 +112,7 @@ links: [
 <svelte:window onkeydown={onKeydown} />
 
 {#if ready}
+	<div class="ambient" aria-hidden="true"></div>
 	<ConfirmDialog
 		open={discardOpen}
 		title={t('common.discardTitle')}
@@ -208,7 +209,41 @@ links: [
 		height: 100%;
 		min-height: 0;
 		overflow: hidden;
-		background: var(--canvas);
+		background: transparent;
+	}
+
+	/* The window floats over a red-dusk wallpaper; it must stay visible,
+	   so the shell and content column remain transparent. */
+	.ambient {
+		position: fixed;
+		inset: 0;
+		z-index: 0;
+		overflow: hidden;
+		pointer-events: none;
+		background: var(--ambient);
+	}
+
+	.ambient::before,
+	.ambient::after {
+		content: '';
+		position: absolute;
+		top: -12rem;
+		right: -8rem;
+		width: 38rem;
+		height: 22rem;
+		transform: rotate(-38deg);
+		background: linear-gradient(90deg, transparent, var(--ambient-streak), transparent);
+		filter: blur(42px);
+	}
+
+	.ambient::after {
+		top: -4rem;
+		right: -14rem;
+		width: 30rem;
+		height: 12rem;
+		transform: rotate(-32deg);
+		filter: blur(28px);
+		opacity: 0.7;
 	}
 
 	.sidebar {
@@ -220,8 +255,9 @@ links: [
 		max-height: 100%;
 		flex-direction: column;
 		padding: var(--space-4) var(--space-3);
-		border-right: 1px solid var(--line);
+		border-right: 1px solid var(--window-stroke);
 		background: var(--surface);
+		box-shadow: var(--highlight-top);
 		/* Never scroll the whole rail — only .side-nav scrolls. */
 		overflow: hidden;
 	}
@@ -277,6 +313,7 @@ links: [
 	}
 
 	.nav-group a {
+		position: relative;
 		display: flex;
 		align-items: center;
 		gap: var(--space-3);
@@ -295,14 +332,28 @@ links: [
 	}
 
 	.nav-group a:hover {
-		background: var(--surface-subtle);
+		background: var(--surface-selected);
 		color: var(--ink);
 	}
 
 	.nav-group a.active {
-		border-color: var(--surface-inverse);
-		background: var(--surface-inverse);
-		color: var(--ink-inverse);
+		border-color: transparent;
+		background: var(--surface-selected);
+		color: var(--ink);
+	}
+
+	/* Red is a signal, not a fill: a thin light bar marks the active route. */
+	.nav-group a.active::before {
+		content: '';
+		position: absolute;
+		left: 0.34rem;
+		top: 50%;
+		width: 2px;
+		height: 0.95rem;
+		border-radius: 999px;
+		background: var(--accent);
+		box-shadow: 0 0 10px var(--accent-soft);
+		transform: translateY(-50%);
 	}
 
 	.side-footer {
