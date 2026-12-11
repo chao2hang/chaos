@@ -332,8 +332,11 @@ mod tests {
     /// say so instead of letting the node time out without explanation.
     #[test]
     fn warns_when_no_bypass_rule_can_be_rendered() {
+        assert!(
+            link_compatibility_warnings("ss://YWVzLTI1Ni1nY206cGFzc0AxLjIuMy40OjgzODg=").is_empty()
+        );
         assert_eq!(
-            link_compatibility_warnings("ss://YWVzLTI1Ni1nY206cGFzc0AxLjIuMy40OjgzODg="),
+            link_compatibility_warnings("ss://not-a-valid-link"),
             vec![WARN_NODE_BYPASS_UNAVAILABLE]
         );
         assert_eq!(
