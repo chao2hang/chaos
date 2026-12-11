@@ -873,5 +873,6 @@
   "error.update_in_progress": "已有更新正在进行。",
   "error.update_version_not_found": "最新 Release 中未找到请求的版本。",
   "error.update_not_available": "没有可用的新版本。",
-  "error.update_asset_not_found": "没有找到适用于当前架构的安装包。"
+  "error.update_asset_not_found": "没有找到适用于当前架构的安装包。",
+  "error.pageNotFound": "你访问的页面不存在。"
 }

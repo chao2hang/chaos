@@ -1,7 +1,7 @@
-import { resolveDuration, type ToastTone } from './toastDuration';
+import { capToasts, resolveDuration, type ToastTone } from './toastDuration';
 
 export type { ToastTone };
-export { resolveDuration };
+export { resolveDuration, capToasts };
 
 export type ToastOptions = {
 	id?: string;
@@ -32,11 +32,7 @@ function create(options: ToastOptions): string {
 		tone,
 		duration: resolveDuration(tone, options.duration)
 	};
-	const existing = items.findIndex((toast) => toast.id === id);
-	items =
-		existing === -1
-			? [...items.slice(-(MAX_VISIBLE_TOASTS - 1)), item]
-			: items.map((toast) => (toast.id === id ? item : toast));
+	items = capToasts(items, item, MAX_VISIBLE_TOASTS);
 	return id;
 }
 
