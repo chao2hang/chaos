@@ -136,7 +136,7 @@ pub fn groups_router() -> Router<AppState> {
         .route("/groups", get(list_groups).post(create_group))
         .route(
             "/groups/{id}",
-            axum::routing::patch(update_group).delete(delete_group),
+            get(get_group).patch(update_group).delete(delete_group),
         )
         .route(
             "/groups/{id}/members",
@@ -218,6 +218,25 @@ async fn list_groups(
     let groups = chaos_store::list_groups(&state.pool).await?;
     let out = enrich_groups(&state, groups).await?;
     Ok(Json(serde_json::json!({ "groups": out })))
+}
+
+/// Single-group read.
+///
+/// The collection, the member subresource and PATCH/DELETE all existed but the
+/// item itself answered 405, so a client holding an id had to list the whole
+/// collection to read one group.
+async fn get_group(
+    _user: AuthUser,
+    State(state): State<AppState>,
+    RequestLocale(locale): RequestLocale,
+    Path(id): Path<String>,
+) -> Result<Json<GroupDto>, ApiError> {
+    let group = chaos_store::list_groups(&state.pool)
+        .await?
+        .into_iter()
+        .find(|g| g.id == id)
+        .ok_or_else(|| ApiError::not_found("not_found", locale))?;
+    Ok(Json(enrich_group(&state, group).await?))
 }
 
 async fn create_group(
@@ -668,5 +687,43 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(removed.status(), StatusCode::OK);
+    }
+
+    /// The item read used to answer 405 while the collection and the member
+    /// subresource both worked, so a client holding an id had to list
+    /// everything to read one group.
+    #[tokio::test]
+    async fn reads_a_single_group_by_id() {
+        let (app, state) = test_app().await;
+        let admin = issue_token("u1", "admin", &state.jwt_secret).unwrap();
+
+        let created = app
+            .clone()
+            .oneshot(authed(
+                "POST",
+                "/api/v1/groups",
+                &admin,
+                r#"{"name":"solo","policy":"min"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::OK);
+        let id = json_body(created).await["id"].as_str().unwrap().to_string();
+
+        let read = app
+            .clone()
+            .oneshot(authed("GET", &format!("/api/v1/groups/{id}"), &admin, ""))
+            .await
+            .unwrap();
+        assert_eq!(read.status(), StatusCode::OK);
+        let body = json_body(read).await;
+        assert_eq!(body["id"], id);
+        assert_eq!(body["name"], "solo");
+
+        let missing = app
+            .oneshot(authed("GET", "/api/v1/groups/nope", &admin, ""))
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     }
 }
