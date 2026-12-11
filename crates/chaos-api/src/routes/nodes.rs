@@ -721,6 +721,70 @@ mod tests {
         assert!(marker.is_none(), "unrelated tag edit set {marker:?}");
     }
 
+    /// A group with explicit members ignores its `filter_tag` when the publish
+    /// path expands it, so a retag there changes nothing and must not force a
+    /// republish.
+    #[tokio::test]
+    async fn retagging_a_node_selected_by_an_explicit_group_does_not_require_republish() {
+        let (app, state) = test_app().await;
+        let token = issue_token("u1", "admin", &state.jwt_secret).unwrap();
+
+        let group = chaos_store::insert_group(&state.pool, "explicit", "min", Some("edge"), 0)
+            .await
+            .unwrap();
+        insert_node_with_id(
+            &state.pool,
+            Some("n-explicit".into()),
+            NewNode {
+                name: "ex",
+                tag: Some("edge"),
+                link: "trojan://pw@10.9.9.4:443#ex",
+                protocol: Some("trojan"),
+                address: Some("10.9.9.4:443"),
+                subscription_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        chaos_store::add_group_member(&state.pool, &group.id, "n-explicit", 1)
+            .await
+            .unwrap();
+        let document = serde_json::json!({
+            "version": 5,
+            "nodes": [
+                {"id": "start", "type": "start", "position": {"x": 0, "y": 0}, "data": {}},
+                {"id": "g", "type": "node_group", "position": {"x": 400, "y": 0}, "data": {
+                    "name": "explicitflow", "policy": "min",
+                    "sources": [{"kind": "group", "id": group.id}]}},
+                {"id": "direct", "type": "builtin", "position": {"x": 600, "y": 200}, "data": {"builtin": "direct"}},
+                {"id": "end", "type": "end", "position": {"x": 800, "y": 0}, "data": {}}
+            ],
+            "edges": [{"id": "e3", "source": "end", "target": "g"}],
+            "viewport": {"x": 0.0, "y": 0.0, "zoom": 1.0}
+        })
+        .to_string();
+        chaos_store::set_meta(&state.pool, chaos_store::META_ORCHESTRATION_FLOW, &document)
+            .await
+            .unwrap();
+
+        let patched = app
+            .oneshot(authed(
+                "PATCH",
+                "/api/v1/nodes/n-explicit",
+                &token,
+                r#"{"name":"ex","tag":"retired","link":"trojan://pw@10.9.9.4:443#ex"}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(patched.status(), StatusCode::OK);
+
+        let marker =
+            chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_NEEDS_REPUBLISH)
+                .await
+                .unwrap();
+        assert!(marker.is_none(), "explicit-member retag set {marker:?}");
+    }
+
     /// `group_members` cascades on node delete. Dropping a member this way used
     /// to be refused for subscription refresh but allowed here, which quietly
     /// stripped the member from every group that listed it.

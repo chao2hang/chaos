@@ -1324,17 +1324,32 @@ pub(crate) async fn published_tag_group_membership_changed(
     let document: OrchestrationDocument = serde_json::from_str(&raw)
         .map_err(|error| ApiError::internal_logged(chaos_i18n::Locale::En, error))?;
     let groups = chaos_store::list_groups(&state.pool).await?;
-    let group_filters: HashMap<String, Option<String>> = groups
+    // `SourceCatalog` only derives members from `filter_tag` when the group has
+    // no explicit membership rows; a group that lists its members explicitly
+    // ignores the tag entirely, so a retag there is not a configuration change.
+    let mut explicit: HashSet<String> = HashSet::new();
+    for member in chaos_store::list_all_group_members(&state.pool).await? {
+        explicit.insert(member.group_id);
+    }
+    let tag_groups: HashSet<String> = groups
         .into_iter()
-        .map(|group| (group.id, group.filter_tag))
+        .filter(|group| !explicit.contains(&group.id))
+        .filter(|group| {
+            group
+                .filter_tag
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|filter| candidate_tags.contains(filter))
+        })
+        .map(|group| group.id)
         .collect();
+    if tag_groups.is_empty() {
+        return Ok(false);
+    }
     Ok(document.nodes.iter().any(|node| {
         node.kind == FlowNodeKind::NodeGroup
             && node.data.sources.iter().any(|source| match source {
-                GroupSource::Group { id, .. } => group_filters
-                    .get(id)
-                    .and_then(|filter| filter.as_deref())
-                    .is_some_and(|filter| candidate_tags.contains(filter)),
+                GroupSource::Group { id, .. } => tag_groups.contains(id),
                 _ => false,
             })
     }))
