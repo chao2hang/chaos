@@ -8,10 +8,10 @@
 			Paint the stored theme and language before the bundle loads.
 			initTheme()/initLocale() only run on mount, which is after the first
 			paint: an operator who picked dark on a light-mode OS got a white
-			flash for ~250 ms, and a zh-CN reader got ~1 s of English markup on
-			every navigation. Both values live in localStorage, so they can be
-			applied here with no network cost. The defaults in app.css and the
-			layout stay as the no-JS / first-visit fallback.
+			flash for ~250 ms, and a zh-CN reader got a lang="en" document on
+			every navigation until hydration. Both values live in localStorage,
+			so they can be applied here with no network cost. The defaults in
+			app.css and the layout stay as the no-JS / first-visit fallback.
 		-->
 		<script>
 			(() => {
