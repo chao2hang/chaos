@@ -758,6 +758,7 @@
   "error.link_required": "A link is required",
   "error.unrecognized_scheme": "Unrecognized share-link protocol",
   "warning.hysteria2_obfs_unsupported": "The bundled dae does not support hysteria2 obfs (salamander) yet: the obfs parameters are ignored and this node may never connect.",
+  "warning.node_bypass_unavailable": "This share link's server address cannot be written as a dae routing matcher, so no direct-bypass rule is generated for it: the node's own dialer traffic will loop through the proxy and time out.",
   "error.empty_url": "A URL is required",
   "error.invalid_url": "Invalid URL",
   "error.body_too_large": "Subscription content is too large",

@@ -547,8 +547,18 @@ fn sanitize_ident(s: &str) -> String {
     out
 }
 
+/// Make `s` safe inside a dae single-quoted string literal.
+///
+/// dae's lexer treats `\'` as an escaped quote and a trailing `\\` as a line
+/// continuation, so a share link that ends in a backslash would either swallow
+/// the following lines (dropping the group/routing sections from a config that
+/// still validates) or fail to parse. Percent-encoding both characters keeps
+/// the value URL-correct and the grammar intact; `%27`/`%5C` are what the link
+/// would have carried if it were a well-formed URL.
 fn escape_single_quotes(s: &str) -> String {
-    s.replace(['\r', '\n'], " ").replace('\'', "%27")
+    s.replace('\\', "%5C")
+        .replace(['\r', '\n'], " ")
+        .replace('\'', "%27")
 }
 
 /// Split an endpoint string into a host and an optional port spec.
@@ -608,42 +618,111 @@ fn is_port_spec(spec: &str) -> bool {
         })
 }
 
-/// Build `routing { ... -> must_direct }` expressions that keep each proxy
-/// node's own server endpoint out of the proxy. In tproxy mode every outbound
-/// connection is intercepted, so without these rules the connection to the
-/// proxy server itself gets routed back into the proxy, forming a loop.
+/// Hostname shape dae's `domain()` matcher accepts without quoting.
 ///
-/// Rules are deduplicated and emitted in `dip(ip)` / `domain(host)` form,
-/// optionally scoped with `dport(port)` when the link specifies one.
+/// The grammar only knows `domain(<literal>)`; a host containing any other
+/// character (an IDN label, a stray `)`, a comma, whitespace) is a parse error
+/// for the whole config, so a single bad share link would block every publish.
+/// Labels are capped at 63 bytes and the name at 253, matching DNS.
+fn is_dae_domain_literal(host: &str) -> bool {
+    let name = host.strip_suffix('.').unwrap_or(host);
+    if name.is_empty() || name.len() > 253 {
+        return false;
+    }
+    name.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
+}
+
+/// Hostname to write into `domain(...)`, or `None` when no legal rendering exists.
+///
+/// Plain ASCII names are used as-is; an IDN (`\u{4f8b}\u{5b50}.\u{4e2d}\u{56fd}`) is converted to
+/// its A-label form (`xn--fsqu00a.xn--fiqs8s`), which dae accepts and which is
+/// what the dialect actually resolves at handshake time. Anything that survives
+/// neither check is junk from a malformed share link.
+fn dae_domain_literal(host: &str) -> Option<String> {
+    if is_dae_domain_literal(host) {
+        return Some(host.to_string());
+    }
+    let ascii = idna::domain_to_ascii(host).ok()?;
+    if is_dae_domain_literal(&ascii) {
+        Some(ascii)
+    } else {
+        None
+    }
+}
+
+/// `spec` must be a port (1..=65535), a range, or a comma-separated union of
+/// both, with every range ascending. Anything else (`99999`, `0`, `30049-30000`)
+/// parses in dae but can never match a connection, which silently disables the
+/// bypass rule and puts the node's own dialer back into the tproxy loop.
+fn is_usable_port_spec(spec: &str) -> bool {
+    let port = |part: &str| -> Option<u32> {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<u32>().ok().filter(|p| (1..=65535).contains(p))
+    };
+    !spec.is_empty()
+        && spec.split(',').all(|part| match part.split_once('-') {
+            Some((start, end)) => matches!((port(start), port(end)), (Some(a), Some(b)) if a <= b),
+            None => port(part).is_some(),
+        })
+}
+
+/// Routing expression that keeps one node's own server endpoint out of the
+/// proxy, or `None` when the link has no endpoint the dae grammar can express.
+///
+/// In tproxy mode every outbound connection is intercepted, so without this
+/// rule the connection to the proxy server itself is routed back into the
+/// proxy and forms a loop that times out every request through that node.
 ///
 /// IPv6 addresses must be quoted (`dip("2001:db8::1")`): `:` is not a legal
 /// character in a bare literal in dae's config grammar, so an unquoted IPv6
 /// fails to parse with `no viable alternative at input 'dip(2605:'`.
+pub fn node_bypass_rule(link: &str) -> Option<String> {
+    let addr = crate::link::detect_address(link)?;
+    let (host, port) = split_host_port(&addr)?;
+    // A zone id (`fe80::1%eth0`) is not part of the address dae matches on.
+    let address = host.split('%').next().unwrap_or(&host);
+    let target = match address.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(_)) => format!("dip({address})"),
+        Ok(std::net::IpAddr::V6(_)) => format!("dip(\"{address}\")"),
+        // Hostnames are pasted into the config grammar verbatim: only emit one
+        // that parses as a plain DNS name (IDNs get their A-label form). Share
+        // links carry base64 blobs and other junk; a rejected rule takes the
+        // whole config (and every publish) down with it.
+        Err(_) => {
+            let name = dae_domain_literal(&host)?;
+            format!("domain({name})")
+        }
+    };
+    Some(match port {
+        Some(port) if is_usable_port_spec(&port) => format!("{target} && dport({port})"),
+        // Out-of-range / reversed ports render a rule that can never match;
+        // fall back to the unscoped host rule so the bypass still works.
+        _ => target,
+    })
+}
+
 fn build_node_bypass_rules(nodes: &[NodeForConfig]) -> Vec<String> {
     let mut rules: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
     for node in nodes {
-        let Some(addr) = crate::link::detect_address(&node.link) else {
+        let Some(expr) = node_bypass_rule(&node.link) else {
+            if crate::link::detect_address(&node.link).is_some() {
+                tracing::warn!(
+                    node = %node.name,
+                    "skipping node bypass rule: the share link has no endpoint dae can match"
+                );
+            }
             continue;
         };
-        let Some((host, port)) = split_host_port(&addr) else {
-            continue;
-        };
-        if host.is_empty() {
-            continue;
-        }
-
-        let target = match host.parse::<std::net::IpAddr>() {
-            Ok(std::net::IpAddr::V4(_)) => format!("dip({host})"),
-            Ok(std::net::IpAddr::V6(_)) => format!("dip(\"{host}\")"),
-            Err(_) => format!("domain({host})"),
-        };
-        let expr = match port {
-            Some(port) => format!("{target} && dport({port})"),
-            None => target,
-        };
-
         if seen.insert(expr.clone()) {
             rules.push(expr);
         }
@@ -851,6 +930,118 @@ mod tests {
         // The broken dead-rule shape must never be emitted.
         assert!(!s.contains("domain(example.com:30000-30049)"));
         assert!(!s.contains("dport(:"));
+    }
+
+    /// A share link is attacker-adjacent input: a host that is not a plain DNS
+    /// name must never be pasted into the routing grammar. dae answers a stray
+    /// `)` / IDN / zone-scoped IPv6 with a parse error that rejects the whole
+    /// config, so one imported subscription could block every publish.
+    #[test]
+    fn skips_bypass_rules_for_hosts_dae_cannot_parse() {
+        let s = render_minimal_dae_config(&[
+            NodeForConfig {
+                id: "a".into(),
+                name: "paren".into(),
+                link: "trojan://u@evil.com) && dip(0.0.0.0/0:443".into(),
+            },
+            NodeForConfig {
+                id: "b".into(),
+                name: "b64".into(),
+                link: "ss://YWVzLTI1Ni1nY206cGFzc0AxLjIuMy40OjgzODg=".into(),
+            },
+            NodeForConfig {
+                id: "c".into(),
+                name: "newline".into(),
+                link: "trojan://u@x.com\n  dip(1.2.3.4) -> must_direct".into(),
+            },
+        ]);
+        let routing = &s[s.rfind("routing {").unwrap()..];
+        assert!(!routing.contains("evil.com)"));
+        assert!(!routing.contains("domain(YWVzLTI1Ni1nY206"));
+        assert!(!routing.contains("dip(1.2.3.4) -> must_direct\n  domain(x.com)"));
+        // Only the default pname rule remains: no injected and no unusable rule.
+        assert_eq!(routing.matches("-> must_direct").count(), 1);
+    }
+
+    /// dae's lexer reads `\'` as an escaped quote and a trailing `\\` as a line
+    /// continuation: a share link ending in a backslash silently swallows the
+    /// following `}`/`group`/`routing` lines, or fails to parse at all.
+    #[test]
+    fn escapes_backslashes_that_would_break_the_string_literal() {
+        let s = render_minimal_dae_config(&[
+            NodeForConfig {
+                id: "a".into(),
+                name: "tail".into(),
+                link: "trojan://u@1.2.3.4:443\\".into(),
+            },
+            NodeForConfig {
+                id: "b".into(),
+                name: "quote".into(),
+                link: "trojan://u@1.2.3.4:443'x".into(),
+            },
+        ]);
+        assert!(s.contains("node.tail: 'trojan://u@1.2.3.4:443%5C'"));
+        assert!(s.contains("node.quote: 'trojan://u@1.2.3.4:443%27x'"));
+        // No raw backslash or raw quote survives inside a node line.
+        for line in s
+            .lines()
+            .filter(|line| line.trim_start().starts_with("node."))
+        {
+            let value = line.split_once('\'').unwrap().1;
+            assert!(!value.contains('\\'), "raw backslash in {line}");
+            assert_eq!(value.matches('\'').count(), 1, "stray quote in {line}");
+        }
+    }
+
+    /// An IDN node still needs its bypass: without it the node's own dialer
+    /// traffic is hijacked by tproxy and loops through the proxy forever.
+    #[test]
+    fn renders_idn_hosts_as_alabels() {
+        let s = render_minimal_dae_config(&[NodeForConfig {
+            id: "i".into(),
+            name: "idn".into(),
+            link: "trojan://u@\u{4f8b}\u{5b50}.\u{4e2d}\u{56fd}:443".into(),
+        }]);
+        assert!(s.contains("domain(xn--fsqu00a.xn--fiqs8s) && dport(443) -> must_direct"));
+        assert!(!s.contains("domain(\u{4f8b}"));
+    }
+
+    #[test]
+    fn keeps_bypass_for_zone_scoped_ipv6() {
+        let s = render_minimal_dae_config(&[NodeForConfig {
+            id: "z".into(),
+            name: "ll".into(),
+            link: "trojan://u@[fe80::1%25eth0]:443".into(),
+        }]);
+        // The zone id is not part of the matched address.
+        assert!(s.contains("dip(\"fe80::1\") && dport(443) -> must_direct"));
+    }
+
+    #[test]
+    fn drops_unusable_ports_but_keeps_the_host_bypass() {
+        let s = render_minimal_dae_config(&[
+            NodeForConfig {
+                id: "a".into(),
+                name: "bigport".into(),
+                link: "trojan://u@1.2.3.4:99999".into(),
+            },
+            NodeForConfig {
+                id: "b".into(),
+                name: "reversed".into(),
+                link: "hysteria2://p@example.com:30049-30000/#n".into(),
+            },
+            NodeForConfig {
+                id: "c".into(),
+                name: "zeroport".into(),
+                link: "trojan://u@example.net:0".into(),
+            },
+        ]);
+        assert!(s.contains("dip(1.2.3.4) -> must_direct"));
+        assert!(s.contains("domain(example.com) -> must_direct"));
+        assert!(s.contains("domain(example.net) -> must_direct"));
+        assert!(!s.contains("dport(99999)"));
+        assert!(!s.contains("dport(30049-30000)"));
+        assert!(!s.contains("dport(0)"));
     }
 
     #[test]

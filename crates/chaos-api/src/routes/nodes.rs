@@ -981,6 +981,36 @@ mod tests {
         assert!(body["results"][1]["node"]["warnings"].is_null());
     }
 
+    /// A link whose host cannot be written as a dae matcher still imports, but
+    /// it must carry a warning: without that advice the operator only sees the
+    /// node time out (no bypass rule → the dialer loops through the proxy).
+    #[tokio::test]
+    async fn import_link_without_renderable_host_warns() {
+        let (app, state) = test_app().await;
+        let token = issue_token("u1", "admin", &state.jwt_secret).unwrap();
+        let import = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/nodes")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"links":[{"link":"ss://YWVzLTI1Ni1nY206cGFzc0AxLjIuMy40OjgzODg="}]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(import.status(), StatusCode::OK);
+        let body = json_body(import).await;
+        assert_eq!(body["results"][0]["ok"], true);
+        let warnings = body["results"][0]["node"]["warnings"]
+            .as_array()
+            .expect("unrenderable host must warn");
+        assert_eq!(warnings[0]["code"], "node_bypass_unavailable");
+    }
+
     #[tokio::test]
     async fn import_invalid_link_localizes() {
         let (app, state) = test_app().await;

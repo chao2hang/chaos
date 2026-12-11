@@ -36,6 +36,11 @@ pub fn is_udp_only_protocol(protocol: &str) -> bool {
 /// bundled dae data plane silently drops.
 pub const WARN_HYSTERIA2_OBFS_UNSUPPORTED: &str = "hysteria2_obfs_unsupported";
 
+/// The link parses, but its endpoint cannot be written as a `dip()`/`domain()`
+/// matcher, so no `must_direct` bypass is rendered for it and tproxy will route
+/// the node's own connection back into the proxy (endless timeouts).
+pub const WARN_NODE_BYPASS_UNAVAILABLE: &str = "node_bypass_unavailable";
+
 /// Inspect a share link for parameters the bundled dae silently drops.
 ///
 /// The vendored dae (olicesx/outbound fork, as bundled in dae v2.0.0) does not
@@ -55,14 +60,22 @@ pub fn link_compatibility_warnings(link: &str) -> Vec<&'static str> {
     if scheme.is_empty() {
         return Vec::new();
     }
+
+    let mut warnings = Vec::new();
+    // No endpoint the routing grammar can express → no `must_direct` bypass →
+    // the node's own dialer connection is hijacked by tproxy and loops.
+    if detect_address(link).is_some() && crate::config_render::node_bypass_rule(link).is_none() {
+        warnings.push(WARN_NODE_BYPASS_UNAVAILABLE);
+    }
+
     if !matches!(scheme.to_ascii_lowercase().as_str(), "hysteria2" | "hy2") {
-        return Vec::new();
+        return warnings;
     }
 
     // Query sits between the first '?' and the fragment ('#').
     let before_fragment = rest.split('#').next().unwrap_or(rest);
     let Some(query) = before_fragment.split_once('?').map(|(_, query)| query) else {
-        return Vec::new();
+        return warnings;
     };
     let has_key = |name: &str| {
         query.split('&').any(|pair| {
@@ -71,10 +84,9 @@ pub fn link_compatibility_warnings(link: &str) -> Vec<&'static str> {
         })
     };
     if has_key("obfs") || has_key("obfs-password") {
-        vec![WARN_HYSTERIA2_OBFS_UNSUPPORTED]
-    } else {
-        Vec::new()
+        warnings.push(WARN_HYSTERIA2_OBFS_UNSUPPORTED);
     }
+    warnings
 }
 
 /// Best-effort host:port (or host) extraction from a URL-ish share link.
@@ -280,6 +292,29 @@ mod tests {
         // Range-port links work on the bundled dae; no warning for them.
         assert!(
             link_compatibility_warnings("hysteria2://pass@h:30000-30049/?insecure=1#n").is_empty()
+        );
+    }
+
+    /// A link whose endpoint cannot be rendered as `dip()`/`domain()` gets no
+    /// bypass rule, so its own dialer traffic loops. The import surface has to
+    /// say so instead of letting the node time out without explanation.
+    #[test]
+    fn warns_when_no_bypass_rule_can_be_rendered() {
+        assert_eq!(
+            link_compatibility_warnings("ss://YWVzLTI1Ni1nY206cGFzc0AxLjIuMy40OjgzODg="),
+            vec![WARN_NODE_BYPASS_UNAVAILABLE]
+        );
+        assert_eq!(
+            link_compatibility_warnings("trojan://u@evil.com) && dip(1.1.1.1:443"),
+            vec![WARN_NODE_BYPASS_UNAVAILABLE]
+        );
+        // A plain host renders a bypass rule, so nothing is reported.
+        assert!(link_compatibility_warnings("trojan://u@example.com:443").is_empty());
+        assert!(link_compatibility_warnings("trojan://u@1.2.3.4:443").is_empty());
+        // IDN hosts are converted to A-labels and do get a rule.
+        assert!(
+            link_compatibility_warnings("trojan://u@\u{4f8b}\u{5b50}.\u{4e2d}\u{56fd}:443")
+                .is_empty()
         );
     }
 }

@@ -758,6 +758,7 @@
   "error.link_required": "链接为必填",
   "error.unrecognized_scheme": "无法识别分享链接协议",
   "warning.hysteria2_obfs_unsupported": "内置 dae 暂不支持 hysteria2 的 obfs（salamander）混淆：obfs 参数将被忽略，该节点可能始终无法连接。",
+  "warning.node_bypass_unavailable": "该分享链接的服务器地址无法写成 dae 路由匹配式，因此不会生成直连旁路规则：节点自身的拨号流量会被代理再次劫持并形成回环，最终持续超时。",
   "error.empty_url": "URL 为必填",
   "error.invalid_url": "URL 无效",
   "error.body_too_large": "订阅内容过大",

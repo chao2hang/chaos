@@ -285,6 +285,7 @@ version = "0.1.37"
 dependencies = [
  "base64",
  "futures",
+ "idna",
  "percent-encoding",
  "reqwest",
  "serde",
