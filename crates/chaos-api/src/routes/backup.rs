@@ -13,8 +13,8 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
-use sqlx::{Connection, SqlitePool};
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::SqlitePool;
 use tokio::io::AsyncReadExt;
 
 use crate::auth::AdminUser;

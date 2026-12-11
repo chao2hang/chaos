@@ -613,7 +613,6 @@ pub(super) async fn require_idle_status(
 }
 
 pub(super) fn write_status(path: &Path, status: &UpdateStatus) -> Result<(), String> {
-    use std::io::Write;
     let write = || -> io::Result<()> {
         let parent = path.parent().expect("status file has a parent");
         fs::create_dir_all(parent)?;
