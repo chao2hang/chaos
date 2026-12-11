@@ -591,7 +591,7 @@ async fn inspect_staged_database(path: &Path, locale: chaos_i18n::Locale) -> Res
         {
             return Err(invalid(&"missing chaos schema tables"));
         }
-        if let Err(error) = chaos_store::migrate(&pool).await {
+        if let Err(error) = chaos_store::preflight_migrations(&pool).await {
             let migration = error.downcast_ref::<sqlx::migrate::MigrateError>();
             if matches!(migration, Some(sqlx::migrate::MigrateError::VersionMissing(v)) if *v > chaos_store::schema_version()) {
                 return Err(ApiError::conflict("backup_schema_newer", locale));

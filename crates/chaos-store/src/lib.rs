@@ -152,6 +152,28 @@ pub async fn migrate(pool: &SqlitePool) -> Result<()> {
     Ok(())
 }
 
+pub async fn preflight_migrations(pool: &SqlitePool) -> Result<()> {
+    let versions: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(pool)
+            .await?;
+    if let Some(version) = versions.last().copied().filter(|&v| v > schema_version()) {
+        return Err(sqlx::migrate::MigrateError::VersionMissing(version).into());
+    }
+    // SQLx can replay a missing idempotent migration, hiding a gap in the backup's history.
+    if versions.is_empty()
+        || !MIGRATOR
+            .iter()
+            .filter(|migration| !migration.migration_type.is_down_migration())
+            .map(|migration| migration.version)
+            .take(versions.len())
+            .eq(versions)
+    {
+        anyhow::bail!("backup migration history is not a prefix of the embedded migrations");
+    }
+    migrate(pool).await
+}
+
 /// Highest migration version this binary knows. A database that has applied a
 /// *newer* migration cannot be served by this build: sqlx aborts with
 /// `VersionMissing` and the service crash-loops on start. Callers that import a
