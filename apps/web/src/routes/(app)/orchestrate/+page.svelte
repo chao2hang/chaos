@@ -60,6 +60,7 @@ import {
 		import Button from '$lib/components/ui/Button.svelte';
 		import AppPage from '$lib/components/ui/AppPage.svelte';
 		import ConfirmDialog from '$lib/components/ui/ConfirmDialog.svelte';
+		import EmptyState from '$lib/components/ui/EmptyState.svelte';
 		import LoadingState from '$lib/components/ui/LoadingState.svelte';
 		import { toast } from '$lib/toast.svelte';
 		import PageHeader from '$lib/components/ui/PageHeader.svelte';
@@ -80,6 +81,13 @@ import {
 		let selectedNodeId = $state<string | null>(null);
 		let selectedEdgeId = $state<string | null>(null);
 		let loaded = $state(false);
+	/**
+	 * The stored graph could not be loaded (unreadable document, or one written
+	 * by a newer release). The editor must stay closed: rendering an empty canvas
+	 * here would let a single Publish replace the live routing with
+	 * "everything direct".
+	 */
+	let loadError = $state<string | null>(null);
 		let busy = $state<'load' | 'save' | 'publish' | ''>('');
 		let confirmReload = $state(false);
 		let openRouteTest = $state(false);
@@ -215,6 +223,7 @@ import {
 
 	async function load() {
 		busy = 'load';
+		loadError = null;
 		try {
 			const [document, nodeResult, subscriptionResult, groupResult] = await Promise.all([
 				getOrchestration(),
@@ -249,10 +258,17 @@ import {
 			redoStack = [];
 			confirmReload = false;
 		} catch (cause) {
-			toast.error({ title: cause instanceof ApiClientError ? apiErrorText(cause) : t('flow.loadFailed') });
+			const message =
+				cause instanceof ApiClientError ? apiErrorText(cause) : t('flow.loadFailed');
+			// Keep the canvas shut: `loaded` stays false so nothing downstream can
+			// snapshot an empty graph and publish it over the live config.
+			loadError = message;
+			toast.error({ title: message });
 		} finally {
 			busy = '';
-			loaded = true;
+			// Never flip `loaded` on a failed load: the editor would mount on an
+			// empty graph and enable Save/Publish over the live config.
+			if (!loadError) loaded = true;
 		}
 	}
 
@@ -705,7 +721,7 @@ function migrateDomains(
 				<Button
 					icon={Save}
 					loading={busy === 'save'}
-					disabled={!dirty || !!busy}
+					disabled={!!loadError || !loaded || !dirty || !!busy}
 					onclick={() => void saveDraft()}
 				>
 					{t('flow.saveDraft')}
@@ -714,7 +730,7 @@ function migrateDomains(
 				variant="primary"
 				icon={Play}
 				loading={busy === 'publish'}
-				disabled={!validation.dae_compatible || !!busy}
+				disabled={!!loadError || !loaded || !validation.dae_compatible || !!busy}
 				title={!validation.dae_compatible ? t('flow.runtime.applyDisabled') : t('flow.publishApply')}
 				data-testid="publish-orchestration"
 				onclick={() => void publishAndApply()}
@@ -725,7 +741,19 @@ function migrateDomains(
 	</PageHeader>
 
 
-	{#if !loaded}
+	{#if loadError}
+		<EmptyState
+			icon={AlertTriangle}
+			title={t('flow.loadBlocked')}
+			description={loadError}
+		>
+			{#snippet actions()}
+				<Button variant="ghost" icon={RefreshCw} disabled={!!busy} onclick={() => void load()}>
+					{t('common.retry')}
+				</Button>
+			{/snippet}
+		</EmptyState>
+	{:else if !loaded}
 		<LoadingState label={t('common.loading')} />
 		{:else}
 			<div class="mobile-panel-switch">

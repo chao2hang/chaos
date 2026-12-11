@@ -885,5 +885,8 @@
   "error.document_too_large": "The orchestration document exceeds a size limit (500 nodes, 1500 edges, 10000 sources, 128-char ids, 4096-char patterns)",
   "error.unsupported_version": "The orchestration document declares a newer version than this server supports",
   "error.too_many_attempts": "Too many sign-in attempts. Wait a minute and try again.",
-  "flow.planIssue.group_all_members_dead_unused": "Every member of this group failed the last health test, but no rule routes to it, so publishing it cannot take traffic down."
+  "flow.planIssue.group_all_members_dead_unused": "Every member of this group failed the last health test, but no rule routes to it, so publishing it cannot take traffic down.",
+  "error.orchestration_document_unreadable": "The stored orchestration document cannot be parsed by this build; restore a backup or reset the graph before saving anything",
+  "error.backup_schema_newer": "This backup was written by a newer chaos release and cannot be restored by this build",
+  "flow.loadBlocked": "This configuration cannot be opened"
 }

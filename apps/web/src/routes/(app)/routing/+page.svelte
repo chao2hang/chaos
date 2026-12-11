@@ -3,9 +3,11 @@
 	import { beforeNavigate } from '$app/navigation';
 	import { interceptDirtyNavigation } from '$lib/dirtyNavigation.svelte';
 	import {
+		AlertTriangle,
 		Copy,
 		ExternalLink,
 		Plus,
+		RefreshCw,
 		Route as RouteIcon,
 		Trash2
 	} from '@lucide/svelte';
@@ -127,8 +129,16 @@ import Section from '$lib/components/ui/Section.svelte';
 		return map[kind] ?? kind;
 	}
 
+	/**
+	 * The stored graph could not be read (unrecoverable document, or one written
+	 * by a newer release). Keep the editor shut: an empty canvas here would let
+	 * one "Save draft" blank the published routing.
+	 */
+	let loadError = $state<string | null>(null);
+
 	async function load() {
 		busy = true;
+		loadError = null;
 		try {
 			const orchestration = await getOrchestration();
 			const decorated = decorateDocument({
@@ -142,12 +152,13 @@ import Section from '$lib/components/ui/Section.svelte';
 			viewport = decorated.viewport;
 			savedSnapshot = currentSnapshot();
 		} catch (cause) {
-			toast.error({
-				title: cause instanceof ApiClientError ? apiErrorText(cause) : t('routing.loadFailed')
-			});
+			loadError =
+				cause instanceof ApiClientError ? apiErrorText(cause) : t('routing.loadFailed');
+			toast.error({ title: loadError });
 		} finally {
 			busy = false;
-			loaded = true;
+			// Never open the editor on a failed load.
+			if (!loadError) loaded = true;
 		}
 	}
 
@@ -280,13 +291,26 @@ function requestRemoveRule(id: string) {
 			<Button variant="ghost" icon={Plus} disabled={busy} onclick={addRule}>
 				{t('routing.addRule')}
 			</Button>
-			<Button variant="primary" loading={busy} disabled={!dirty} onclick={() => void saveDraft()}>
+			<Button
+				variant="primary"
+				loading={busy}
+				disabled={!!loadError || !loaded || !dirty}
+				onclick={() => void saveDraft()}
+			>
 				{t('routing.saveDraft')}
 			</Button>
 		{/snippet}
 	</PageHeader>
 
-	{#if !loaded}
+	{#if loadError}
+		<EmptyState icon={AlertTriangle} title={t('flow.loadBlocked')} description={loadError}>
+			{#snippet actions()}
+				<Button variant="ghost" icon={RefreshCw} disabled={busy} onclick={() => void load()}>
+					{t('common.retry')}
+				</Button>
+			{/snippet}
+		</EmptyState>
+	{:else if !loaded}
 		<LoadingState label={t('common.loading')} />
 	{:else}
 		<p class="page-hint">{t('routing.editNotice')}</p>

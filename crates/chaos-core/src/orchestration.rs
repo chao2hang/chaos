@@ -2028,6 +2028,69 @@ mod tests {
             .any(|e| e.source == "end" && e.target == "direct"));
     }
 
+    /// The graph the live 0.1.36–0.1.39 releases actually published: schema
+    /// version 4, rule node with the singular `matcher` field, a group node
+    /// holding a runtime group id. It has to load, migrate and compile in the
+    /// current build — this is the upgrade path every existing deployment takes.
+    #[test]
+    fn migrates_the_version_4_document_shape_published_by_0_1_36() {
+        let raw = r#"{
+          "version": 4,
+          "nodes": [
+            {"id": "start", "type": "start", "position": {"x": 120.0, "y": 100.0}, "data": {}},
+            {"id": "group-default", "type": "node_group", "position": {"x": 660.0, "y": 100.0},
+             "data": {"name": "JP", "policy": "min_moving_avg",
+                      "sources": [{"kind": "node", "id": "04792851-97f5-43c5-a3d3-c218b3b2fb4c", "weight": 1}],
+                      "runtime_group_id": "72c87785-cebe-4fb1-a297-229764f6d46b"}},
+            {"id": "direct", "type": "builtin", "position": {"x": 660.0, "y": 300.0},
+             "data": {"builtin": "direct"}},
+            {"id": "end", "type": "end", "position": {"x": 120.0, "y": 260.0}, "data": {}},
+            {"id": "rule-1", "type": "rule", "position": {"x": 340.0, "y": 100.0},
+             "data": {"matcher": {"kind": "geosite", "pattern": "geolocation-!cn", "invert": false}, "priority": 1}}
+          ],
+          "edges": [
+            {"id": "end-direct", "source": "end", "target": "direct"},
+            {"id": "start-rule-1", "source": "start", "target": "rule-1"},
+            {"id": "rule-1-group", "source": "rule-1", "target": "group-default"}
+          ],
+          "viewport": {"x": -173.1, "y": -77.6, "zoom": 0.978}
+        }"#;
+
+        let document: OrchestrationDocument =
+            serde_json::from_str(raw).expect("v4 document parses");
+        assert_eq!(document.version, 4);
+        let migrated = migrate_orchestration_document(document);
+        assert_eq!(migrated.version, ORCHESTRATION_VERSION);
+        assert!(migrated.validate().valid, "migrated graph must validate");
+        let compiled = migrated.compile().expect("migrated graph compiles");
+        assert_eq!(
+            compiled
+                .conditions
+                .iter()
+                .map(|route| (route.condition.as_str(), route.outbound.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("domain(geosite:geolocation-!cn)", "JP")]
+        );
+        // The singular `matcher` must survive as the one-element V5 list, or the
+        // next Save would drop the only rule.
+        let rule = migrated
+            .nodes
+            .iter()
+            .find(|node| node.id == "rule-1")
+            .expect("rule node");
+        assert_eq!(rule.data.matchers.len(), 1);
+        assert_eq!(rule.data.matchers[0].pattern, "geolocation-!cn");
+        let group = migrated
+            .nodes
+            .iter()
+            .find(|node| node.id == "group-default")
+            .expect("group node");
+        assert_eq!(
+            group.data.runtime_group_id.as_deref(),
+            Some("72c87785-cebe-4fb1-a297-229764f6d46b")
+        );
+    }
+
     #[test]
     fn migrates_v2_document_injects_start_end_and_start_rule_edges() {
         let v2 = OrchestrationDocument {

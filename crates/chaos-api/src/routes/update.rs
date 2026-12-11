@@ -373,6 +373,24 @@ async fn apply_update(
         }
     }
 
+    // Snapshot the database before the new release touches it. The installer
+    // starts the new binary, which runs any new migration; if the health check
+    // then fails, the rollback restores the *previous binary*, and that build
+    // cannot open a database migrated by a newer release (sqlx `VersionMissing`,
+    // crash loop). Rolling the database back with the binary is the only way the
+    // automatic rollback can actually work.
+    let db_snapshot = PathBuf::from(UPDATE_DIR).join("pre-update.db");
+    if let Some(db) = database_path_if_exists() {
+        let _ = std::fs::remove_file(&db_snapshot);
+        if let Err(error) =
+            crate::routes::backup::snapshot_database(&state.pool, &db_snapshot).await
+        {
+            tracing::warn!(path = %db.display(), %error, "failed to snapshot the database before an update");
+        } else {
+            tracing::info!(path = %db_snapshot.display(), "snapshotted the database before an update");
+        }
+    }
+
     let script = make_update_script(&deb_path, &asset_name, &target, &started_at);
     let script_path = PathBuf::from(UPDATE_DIR).join("apply-update.sh");
     write_script(&script_path, &script)?;
@@ -598,6 +616,12 @@ fn set_executable(path: &Path) -> Result<(), ApiError> {
         .map_err(|err| ApiError::internal_logged(chaos_i18n::Locale::En, err))
 }
 
+/// The SQLite file this process reads, when it actually points at a file.
+fn database_path_if_exists() -> Option<PathBuf> {
+    let path = crate::routes::backup::db_path();
+    path.is_file().then_some(path)
+}
+
 fn systemd_available() -> bool {
     which("systemctl")
 }
@@ -641,6 +665,11 @@ fn make_update_script(deb_path: &Path, asset_name: &str, target: &str, started_a
     let pkg_dir = "/usr/lib/chaos";
     let web_dir = "/usr/share/chaos/web";
     let backup_root = format!("{UPDATE_DIR}/backup/{target}-{started_at}");
+    let db_path = crate::routes::backup::db_path().display().to_string();
+    let db_snapshot = PathBuf::from(UPDATE_DIR)
+        .join("pre-update.db")
+        .display()
+        .to_string();
     let deb_path = deb_path.display();
     let update_dir = UPDATE_DIR;
     let status_file = STATUS_FILE;
@@ -658,6 +687,8 @@ ASSET="{asset_name}"
 BACKUP_DIR="{backup_root}"
 PKG_DIR="{pkg_dir}"
 WEB_DIR="{web_dir}"
+DB_PATH="{db_path}"
+DB_SNAPSHOT="{db_snapshot}"
 
 write_status() {{
   phase="$1"
@@ -682,11 +713,24 @@ cleanup_artifacts() {{
   # The downloaded package and the rollback snapshot are only needed until the
   # new version passes its health check. Keeping them forever accumulated
   # roughly 40 MB per update on hosts with limited disk.
-  rm -f "$DEB"
+  rm -f "$DEB" "$DB_SNAPSHOT"
   rm -rf "$BACKUP_DIR" "$UPDATE_DIR/backup"
   # Sweep packages left behind by earlier attempts, including ones from
   # versions that predate this cleanup.
   find "$UPDATE_DIR" -maxdepth 1 -type f -name 'chaos_*.deb' -exec rm -f {{}} + 2>/dev/null || true
+}}
+
+restore_database() {{
+  # The new release may have migrated the database before its health check
+  # failed. The previous binary refuses to start on a schema it does not know,
+  # so the database goes back with the binary — otherwise the "automatic
+  # rollback" leaves chaos in a crash loop.
+  if [ -f "$DB_SNAPSHOT" ] && [ -n "$DB_PATH" ]; then
+    rm -f "$DB_PATH-wal" "$DB_PATH-shm" "$DB_PATH-journal"
+    cp -a "$DB_SNAPSHOT" "$DB_PATH"
+    rm -f "$DB_PATH-wal" "$DB_PATH-shm" "$DB_PATH-journal"
+    chmod 600 "$DB_PATH" 2>/dev/null || true
+  fi
 }}
 
 restore_backup() {{
@@ -711,7 +755,9 @@ mkdir -p "$BACKUP_DIR/web"
 write_status "installing" "Installing $ASSET" ""
 if ! dpkg -i "$DEB"; then
   write_status "failed" "dpkg install failed" "$(date -Iseconds)"
+  systemctl stop "$SERVICE" || true
   restore_backup
+  restore_database
   systemctl restart "$SERVICE" || true
   write_status "rolled_back" "Install failed; previous version restored" "$(date -Iseconds)"
   exit 1
@@ -737,9 +783,11 @@ while [ "$i" -lt 20 ]; do
 done
 
 write_status "failed" "Health check failed after update; rolling back" "$(date -Iseconds)"
+systemctl stop "$SERVICE" || true
 restore_backup
+restore_database
 systemctl restart "$SERVICE" || true
-write_status "rolled_back" "Health check failed; previous version restored" "$(date -Iseconds)"
+write_status "rolled_back" "Health check failed; previous version and database restored" "$(date -Iseconds)"
 exit 1
 "#
     )
@@ -793,6 +841,55 @@ mod tests {
         };
         assert!(name.unwrap().ends_with(expected_suffix));
         assert!(url.unwrap().starts_with("https://example/"));
+    }
+
+    /// The rollback has to restore the database, not only the binaries: the
+    /// new release may have applied a migration, and the previous binary cannot
+    /// open that schema (`VersionMissing` → crash loop). This is the difference
+    /// between "rolled back" and "rollback left chaos dead".
+    #[test]
+    fn update_script_rolls_back_the_database_too() {
+        let script = make_update_script(
+            Path::new("/var/lib/chaos/updates/chaos_0.2.0_amd64.deb"),
+            "chaos_0.2.0_amd64.deb",
+            "0.2.0",
+            "2026-12-11T08:00:00Z",
+        );
+        assert!(script.contains("DB_SNAPSHOT=\"/var/lib/chaos/updates/pre-update.db\""));
+        assert!(
+            script.contains("cp -a \"$DB_SNAPSHOT\" \"$DB_PATH\""),
+            "rollback must copy the snapshot back over the live database"
+        );
+        assert!(
+            script.contains("rm -f \"$DB_PATH-wal\" \"$DB_PATH-shm\" \"$DB_PATH-journal\""),
+            "a stale WAL/journal would replay into the restored file"
+        );
+        // Both rollback paths (dpkg failure, health-check failure) must restore.
+        assert_eq!(
+            script.matches("restore_database").count(),
+            3,
+            "definition + two call sites"
+        );
+        // A successful update drops the snapshot instead of leaving a second
+        // copy of the password database on disk.
+        assert!(script.contains("rm -f \"$DEB\" \"$DB_SNAPSHOT\""));
+
+        // And the generated sh must at least parse.
+        let dir = std::env::temp_dir().join(format!("chaos-update-script-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("apply-update.sh");
+        std::fs::write(&path, &script).unwrap();
+        let status = std::process::Command::new("/bin/sh")
+            .arg("-n")
+            .arg(&path)
+            .status()
+            .expect("run sh -n");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            status.success(),
+            "generated update script has a syntax error"
+        );
     }
 
     #[test]

@@ -11,7 +11,8 @@ use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use sqlx::SqlitePool;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+use sqlx::{Connection, SqlitePool};
 use tokio::io::AsyncReadExt;
 
 use crate::auth::AdminUser;
@@ -55,7 +56,7 @@ fn backup_dir() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("./data/backups"))
 }
 
-fn db_path() -> PathBuf {
+pub(crate) fn db_path() -> PathBuf {
     std::env::var("CHAOS_DATABASE_URL")
         .ok()
         .and_then(|url| url.strip_prefix("sqlite:").map(String::from))
@@ -271,7 +272,12 @@ async fn create_backup(
 }
 
 /// Write a consistent snapshot of the live database to `dest`.
-async fn snapshot_database(pool: &SqlitePool, dest: &Path) -> Result<(), String> {
+///
+/// Also used by the self-update path: a release that applies a migration and
+/// then fails its health check is rolled back to the previous binary, which
+/// cannot open the migrated database (`VersionMissing`). The update script
+/// therefore needs a pre-upgrade snapshot to restore alongside the binaries.
+pub(crate) async fn snapshot_database(pool: &SqlitePool, dest: &Path) -> Result<(), String> {
     // `VACUUM INTO` refuses to overwrite an existing file; the staging directory
     // is freshly created, so `dest` never exists here.
     let path = dest.to_string_lossy().to_string();
@@ -424,8 +430,21 @@ async fn restore_backup(
     // the same lock the apply/publish paths use.
     let _runtime_guard = state.runtime_lock.lock().await;
     // `tar -xzf` and the file replacements below are blocking, so run them off
-    // the async worker threads.
-    let response = tokio::task::spawn_blocking(move || restore_backup_blocking(body.name, locale))
+    // the async worker threads. The archive is staged, then its database is
+    // inspected asynchronously (sqlx), then installed: a database written by a
+    // newer release must be refused *before* it replaces the live file.
+    let staged = tokio::task::spawn_blocking(move || stage_backup_archive(body.name, locale))
+        .await
+        .map_err(|error| {
+            ApiError::internal_logged(locale, format!("restore task failed: {error}"))
+        })??;
+    if let Some(db) = staged.db.clone() {
+        if let Err(error) = inspect_staged_database(&db, locale).await {
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&staged.dir)).await;
+            return Err(error);
+        }
+    }
+    let response = tokio::task::spawn_blocking(move || install_staged_archive(staged, locale))
         .await
         .map_err(|error| {
             ApiError::internal_logged(locale, format!("restore task failed: {error}"))
@@ -438,10 +457,21 @@ async fn restore_backup(
     Ok(response)
 }
 
-fn restore_backup_blocking(
+/// An extracted backup that has passed the structural checks, waiting for the
+/// database to be validated and installed.
+struct StagedArchive {
+    dir: PathBuf,
+    db: Option<PathBuf>,
+    cfg: Option<PathBuf>,
+}
+
+/// Extract the archive into a private staging directory and run the checks that
+/// need no SQLite engine: safe member name, plain files, SQLite magic, dae config
+/// shape.
+fn stage_backup_archive(
     name: String,
     locale: chaos_i18n::Locale,
-) -> Result<Json<RestoreResponse>, ApiError> {
+) -> Result<StagedArchive, ApiError> {
     if !is_safe_backup_name(&name) {
         return Err(ApiError::bad_request("invalid_request", locale));
     }
@@ -504,6 +534,92 @@ fn restore_backup_blocking(
         return Err(ApiError::bad_request("invalid_backup_archive", locale));
     }
 
+    Ok(StagedArchive {
+        dir: extract_dir,
+        db: staged_db,
+        cfg: staged_cfg,
+    })
+}
+
+/// Highest migration version this binary understands.
+fn supported_schema_version() -> i64 {
+    chaos_store::schema_version()
+}
+
+/// Refuse a staged database this build cannot serve.
+///
+/// sqlx aborts `migrate()` with `VersionMissing` when the file has applied a
+/// migration the binary does not ship, so restoring a backup taken on a newer
+/// release and then restarting leaves chaos crash-looping with no API to undo
+/// it. Checking here turns that into a 409 the operator can read.
+///
+/// A SQLite file with a `_sqlx_migrations` table but without chaos's core tables
+/// is likewise rejected: `migrate()` would treat it as an empty database and
+/// re-run migration 001 against unrelated tables.
+async fn inspect_staged_database(path: &Path, locale: chaos_i18n::Locale) -> Result<(), ApiError> {
+    let options = SqliteConnectOptions::new().filename(path).read_only(true);
+    let mut conn = SqliteConnection::connect_with(&options)
+        .await
+        .map_err(|error| {
+            ApiError::internal_logged(locale, format!("open staged database: {error}"))
+        })?;
+
+    let tables: Vec<(String,)> =
+        sqlx::query_as("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .fetch_all(&mut conn)
+            .await
+            .map_err(|error| {
+                ApiError::internal_logged(locale, format!("read staged schema: {error}"))
+            })?;
+    let tables: Vec<String> = tables.into_iter().map(|row| row.0).collect();
+
+    if !tables.iter().any(|table| table == "_sqlx_migrations") {
+        return Err(ApiError::bad_request("invalid_backup_archive", locale));
+    }
+    let missing: Vec<&str> = chaos_store::CORE_TABLES
+        .iter()
+        .copied()
+        .filter(|table| !tables.iter().any(|found| found == table))
+        .collect();
+    if !missing.is_empty() {
+        tracing::warn!(tables = ?missing, "staged database is not a chaos database");
+        return Err(ApiError::bad_request("invalid_backup_archive", locale));
+    }
+
+    let (applied,): (Option<i64>,) = sqlx::query_as("SELECT MAX(version) FROM _sqlx_migrations")
+        .fetch_one(&mut conn)
+        .await
+        .map_err(|error| {
+            ApiError::internal_logged(locale, format!("read staged migrations: {error}"))
+        })?;
+    let applied = applied.unwrap_or(0);
+    let supported = supported_schema_version();
+    if applied > supported {
+        tracing::warn!(
+            backup_schema = applied,
+            supported,
+            "refusing to restore a backup written by a newer chaos release"
+        );
+        return Err(ApiError::coded(
+            axum::http::StatusCode::CONFLICT,
+            "backup_schema_newer",
+            locale,
+        ));
+    }
+    Ok(())
+}
+
+/// Replace the live database / dae config with the staged (and already
+/// validated) copies.
+fn install_staged_archive(
+    staged: StagedArchive,
+    locale: chaos_i18n::Locale,
+) -> Result<Json<RestoreResponse>, ApiError> {
+    let StagedArchive {
+        dir: extract_dir,
+        db: staged_db,
+        cfg: staged_cfg,
+    } = staged;
     let mut restored = Vec::new();
 
     if let Some(staged) = staged_db {
@@ -982,6 +1098,271 @@ mod tests {
     }
 
     /// A restore renames the live database away; SQLite then refuses writes with
+    /// sqlx aborts `migrate()` with `VersionMissing` when the database carries a
+    /// migration this binary does not ship. Restoring such an archive used to
+    /// succeed, then the required restart left chaos crash-looping with no API
+    /// to undo it. It has to be refused while the live database is still intact.
+    #[tokio::test]
+    async fn restore_refuses_a_database_from_a_newer_release() {
+        let _guard = ENV_LOCK.lock().await;
+
+        let dir = std::env::temp_dir().join(format!("chaos-backup-newer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let backups = dir.join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        let db = dir.join("chaos.db");
+
+        let pool = open_file(&db).await;
+        migrate(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, created_at, role) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind("u1")
+        .bind("admin")
+        .bind("test-hash")
+        .bind("now")
+        .bind("admin")
+        .execute(&pool)
+        .await
+        .unwrap();
+        let token = {
+            let state = AppState::new(pool.clone(), "test-secret-key-for-jwt-hs256".to_string());
+            crate::auth::issue_token("u1", "admin", &state.jwt_secret).unwrap()
+        };
+
+        // A "backup" written by a future release: same chaos tables, one applied
+        // migration this build has never heard of.
+        let newer = dir.join("newer.db");
+        sqlx::query("VACUUM INTO ?")
+            .bind(newer.to_string_lossy().to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let newer_pool = open_file(&newer).await;
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+             VALUES (9999, 'from-the-future', 1, x'00', 0)",
+        )
+        .execute(&newer_pool)
+        .await
+        .unwrap();
+        newer_pool.close().await;
+
+        let staging = dir.join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::copy(&newer, staging.join("chaos.db")).unwrap();
+        std::process::Command::new("tar")
+            .arg("-czf")
+            .arg(backups.join("newer.tar.gz"))
+            .arg("-C")
+            .arg(&staging)
+            .arg("chaos.db")
+            .status()
+            .expect("tar");
+
+        let before = std::fs::read(&db).unwrap();
+
+        std::env::set_var("CHAOS_BACKUP_DIR", &backups);
+        std::env::set_var("CHAOS_DATABASE_URL", format!("sqlite:{}", db.display()));
+        std::env::set_var("CHAOS_DAE_WORK_DIR", dir.join("dae"));
+
+        let app = backup_router().with_state(AppState::new(
+            pool.clone(),
+            "test-secret-key-for-jwt-hs256".to_string(),
+        ));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/backups/restore")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"name":"newer.tar.gz"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        std::env::remove_var("CHAOS_BACKUP_DIR");
+        std::env::remove_var("CHAOS_DATABASE_URL");
+        std::env::remove_var("CHAOS_DAE_WORK_DIR");
+
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        assert_eq!(status, StatusCode::CONFLICT, "body: {body}");
+        assert_eq!(body["error"]["code"], "backup_schema_newer");
+        assert_eq!(
+            std::fs::read(&db).unwrap(),
+            before,
+            "the live database must not be replaced by an archive this build cannot serve"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The other direction: a backup taken *before* the current release
+    /// (schema 8, no `api_keys`) must still restore. Rejecting it would make
+    /// every backup older than the running build useless.
+    #[tokio::test]
+    async fn restore_accepts_a_database_from_an_older_release() {
+        let _guard = ENV_LOCK.lock().await;
+
+        let dir = std::env::temp_dir().join(format!("chaos-backup-older-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let backups = dir.join("backups");
+        std::fs::create_dir_all(&backups).unwrap();
+        let db = dir.join("chaos.db");
+
+        let pool = open_file(&db).await;
+        migrate(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, created_at, role) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind("u1")
+        .bind("admin")
+        .bind("test-hash")
+        .bind("now")
+        .bind("admin")
+        .execute(&pool)
+        .await
+        .unwrap();
+        let token = {
+            let state = AppState::new(pool.clone(), "test-secret-key-for-jwt-hs256".to_string());
+            crate::auth::issue_token("u1", "admin", &state.jwt_secret).unwrap()
+        };
+
+        // Roll the snapshot back to schema 8 by dropping the newest migration's
+        // table and its ledger row.
+        let older = dir.join("older.db");
+        sqlx::query("VACUUM INTO ?")
+            .bind(older.to_string_lossy().to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        let older_pool = open_file(&older).await;
+        sqlx::query("DROP TABLE api_keys")
+            .execute(&older_pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 9")
+            .execute(&older_pool)
+            .await
+            .unwrap();
+        older_pool.close().await;
+
+        let staging = dir.join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        std::fs::copy(&older, staging.join("chaos.db")).unwrap();
+        std::process::Command::new("tar")
+            .arg("-czf")
+            .arg(backups.join("older.tar.gz"))
+            .arg("-C")
+            .arg(&staging)
+            .arg("chaos.db")
+            .status()
+            .expect("tar");
+
+        std::env::set_var("CHAOS_BACKUP_DIR", &backups);
+        std::env::set_var("CHAOS_DATABASE_URL", format!("sqlite:{}", db.display()));
+        std::env::set_var("CHAOS_DAE_WORK_DIR", dir.join("dae"));
+
+        // The schema check runs before anything is installed.
+        inspect_staged_database(&older, chaos_i18n::Locale::En)
+            .await
+            .expect("an older chaos database must be restorable");
+
+        let app = backup_router().with_state(AppState::new(
+            pool.clone(),
+            "test-secret-key-for-jwt-hs256".to_string(),
+        ));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/backups/restore")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"name":"older.tar.gz"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        std::env::remove_var("CHAOS_BACKUP_DIR");
+        std::env::remove_var("CHAOS_DATABASE_URL");
+        std::env::remove_var("CHAOS_DAE_WORK_DIR");
+
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        assert_eq!(status, StatusCode::OK, "body: {body}");
+
+        // And the restored file upgrades cleanly on the next boot.
+        let restored = open_file(&db).await;
+        migrate(&restored).await.unwrap();
+        let (has_keys,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'api_keys'",
+        )
+        .fetch_one(&restored)
+        .await
+        .unwrap();
+        assert_eq!(
+            has_keys, 1,
+            "migration 009 must run after restoring an old backup"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A SQLite file that holds `_sqlx_migrations` but none of chaos's tables
+    /// (another product's database, or a truncated copy) must be rejected:
+    /// `migrate()` would treat it as empty and re-run migration 001 into it.
+    #[tokio::test]
+    async fn staged_database_must_carry_chaos_core_tables() {
+        let dir = std::env::temp_dir().join(format!("chaos-backup-foreign-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("chaos.db");
+
+        // Another product's SQLite file: a migration ledger plus unrelated
+        // tables. `is_sqlite_database` accepts it, the schema check must not.
+        let pool = open_file(&db).await;
+        sqlx::query(
+            "CREATE TABLE _sqlx_migrations (
+                 version BIGINT PRIMARY KEY,
+                 description TEXT NOT NULL,
+                 installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                 success BOOLEAN NOT NULL,
+                 checksum BLOB NOT NULL,
+                 execution_time BIGINT NOT NULL
+             )",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+             VALUES (1, 'someone-else', 1, x'00', 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("CREATE TABLE invoices (id INTEGER PRIMARY KEY, amount INTEGER)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+
+        let error = inspect_staged_database(&db, chaos_i18n::Locale::En)
+            .await
+            .expect_err("foreign database must be rejected");
+        assert_eq!(error.status, StatusCode::BAD_REQUEST);
+        assert_eq!(error.code, "invalid_backup_archive");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// SQLITE_READONLY_DBMOVED (1032). That must surface as a conflict telling
     /// the operator to restart, not as an opaque 500.
     #[tokio::test]

@@ -96,17 +96,65 @@ fn secure_database_paths(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Migrations compiled into this binary. Kept in one place so `migrate()` and
+/// [`schema_version`] can never disagree about what this build understands.
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
 /// Run embedded migrations from `./migrations` (relative to this crate).
 pub async fn migrate(pool: &SqlitePool) -> Result<()> {
-    sqlx::migrate!("./migrations")
-        .run(pool)
-        .await
-        .context("failed to run database migrations")?;
+    match MIGRATOR.run(pool).await {
+        Ok(()) => {}
+        // A downgrade (or a database restored from a newer release) hits this:
+        // sqlx refuses to open a schema that has applied migrations it does not
+        // ship. The raw error names only the version number, so say what to do
+        // with it — systemd will retry this binary forever otherwise.
+        Err(sqlx::migrate::MigrateError::VersionMissing(version)) => {
+            anyhow::bail!(
+                "database schema is at migration {version}, newer than this build (max {}); \
+                 this binary cannot serve that database — deploy the newer chaos release, or \
+                 restore the database backup taken before the upgrade",
+                schema_version()
+            );
+        }
+        Err(error) => {
+            return Err(error).context("failed to run database migrations");
+        }
+    }
     ensure_config_defaults(pool)
         .await
         .context("failed to seed config defaults")?;
     Ok(())
 }
+
+/// Highest migration version this binary knows. A database that has applied a
+/// *newer* migration cannot be served by this build: sqlx aborts with
+/// `VersionMissing` and the service crash-loops on start. Callers that import a
+/// database written elsewhere (backup restore) compare against this.
+pub fn schema_version() -> i64 {
+    MIGRATOR
+        .migrations
+        .iter()
+        .map(|migration| migration.version)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Tables every chaos database carries, at any migration version (created by
+/// migrations 001–003 and never dropped). A SQLite file that lacks one of them
+/// is not a chaos database, even if it happens to hold a `_sqlx_migrations`
+/// table.
+pub const CORE_TABLES: &[&str] = &[
+    "users",
+    "subscriptions",
+    "nodes",
+    "latency_results",
+    "groups",
+    "routing_rules",
+    "dns_upstreams",
+    "dns_rules",
+    "config_meta",
+    "group_members",
+];
 
 /// For file URLs like `sqlite:./data/chaos.db` or `sqlite:./data/chaos.db?mode=rwc`,
 /// ensure the parent directory exists. No-op for memory or pure filename paths.
@@ -152,6 +200,198 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(n.0, 0);
+    }
+
+    /// Upgrade path: a database created by the release *before* `009_api_keys`
+    /// must keep every row and pick up the new table, without
+    /// `ensure_config_defaults` re-seeding a group or routing rule over what the
+    /// operator already had.
+    #[tokio::test]
+    async fn migrate_upgrades_a_pre_api_keys_database() {
+        let dir = std::env::temp_dir().join(format!("chaos-store-upgrade-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Rebuild the 0.1.36 schema (migrations 001–008) with sqlx itself, so the
+        // checksums recorded in `_sqlx_migrations` match the files this binary
+        // ships and the upgrade only has to apply 009.
+        let old = [
+            ("001_init.sql", include_str!("../migrations/001_init.sql")),
+            (
+                "002_groups_routing_dns.sql",
+                include_str!("../migrations/002_groups_routing_dns.sql"),
+            ),
+            (
+                "003_group_members.sql",
+                include_str!("../migrations/003_group_members.sql"),
+            ),
+            (
+                "004_user_role.sql",
+                include_str!("../migrations/004_user_role.sql"),
+            ),
+            (
+                "005_node_country_code.sql",
+                include_str!("../migrations/005_node_country_code.sql"),
+            ),
+            (
+                "006_subscription_schedule.sql",
+                include_str!("../migrations/006_subscription_schedule.sql"),
+            ),
+            (
+                "007_config_profiles.sql",
+                include_str!("../migrations/007_config_profiles.sql"),
+            ),
+            (
+                "008_traffic_stats.sql",
+                include_str!("../migrations/008_traffic_stats.sql"),
+            ),
+        ];
+        let migrations_dir = dir.join("migrations");
+        std::fs::create_dir_all(&migrations_dir).unwrap();
+        for (name, sql) in old {
+            std::fs::write(migrations_dir.join(name), sql).unwrap();
+        }
+
+        let db = dir.join("chaos.db");
+        let pool = connect(&format!("sqlite:{}", db.display())).await.unwrap();
+        sqlx::migrate::Migrator::new(migrations_dir.as_path())
+            .await
+            .unwrap()
+            .run(&pool)
+            .await
+            .unwrap();
+
+        // Data an operator would have at 0.1.36: an admin, a node, a group with a
+        // member, and a hand-written routing rule.
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, created_at, role)
+             VALUES ('u1', 'admin', 'hash', '2026-11-01T00:00:00Z', 'admin')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO nodes (id, name, link, subscription_id, created_at)
+             VALUES ('n1', 'Tokyo', 'trojan://u@1.2.3.4:443', NULL, '2026-11-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO groups (id, name, policy, filter_tag, sort_order, created_at)
+             VALUES ('g1', 'proxy', 'min_moving_avg', NULL, 0, '2026-11-01T00:00:00Z')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO group_members (group_id, node_id, weight, sort_order)
+             VALUES ('g1', 'n1', 3, 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO routing_rules (id, expression, outbound, sort_order, enabled)
+             VALUES ('r1', 'domain(suffix: example.com)', 'proxy', 0, 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO config_meta (key, value) VALUES
+                ('routing.fallback', 'direct'),
+                ('dns.fallback', 'alidns')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // The upgrade under test.
+        migrate(&pool).await.unwrap();
+
+        let (keys,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'api_keys'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(keys, 1, "migration 009 must run on an old database");
+
+        let users: Vec<(String, String)> = sqlx::query_as("SELECT id, role FROM users ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(users, vec![("u1".into(), "admin".into())]);
+
+        let nodes: Vec<(String, String)> = sqlx::query_as("SELECT id, name FROM nodes")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+        assert_eq!(nodes, vec![("n1".into(), "Tokyo".into())]);
+
+        let members: Vec<(String, String, i64)> =
+            sqlx::query_as("SELECT group_id, node_id, weight FROM group_members")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            members,
+            vec![("g1".into(), "n1".into(), 3)],
+            "node weights and membership must survive the upgrade"
+        );
+
+        let rules: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT id, expression, outbound FROM routing_rules")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            rules,
+            vec![(
+                "r1".into(),
+                "domain(suffix: example.com)".into(),
+                "proxy".into()
+            )],
+            "an upgrade must not re-seed or rewrite the operator's routing rules"
+        );
+        assert_eq!(
+            get_meta(&pool, "routing.fallback")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("direct")
+        );
+
+        let groups = list_groups(&pool).await.unwrap();
+        assert_eq!(groups.len(), 1, "no duplicate `proxy` group after upgrade");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A database from a newer release (or from a manual downgrade) must fail
+    /// with an actionable message instead of sqlx's bare `VersionMissing(9)`.
+    #[tokio::test]
+    async fn migrate_explains_a_schema_from_a_newer_release() {
+        let pool = connect("sqlite::memory:").await.unwrap();
+        migrate(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+             VALUES (9999, 'from-the-future', 1, x'00', 0)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let error = migrate(&pool)
+            .await
+            .expect_err("newer schema must be refused");
+        let message = format!("{error:#}");
+        assert!(message.contains("9999"), "message: {message}");
+        assert!(
+            message.contains("newer than this build"),
+            "message: {message}"
+        );
     }
 
     #[tokio::test]

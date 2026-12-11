@@ -987,11 +987,7 @@ async fn load_published_or_legacy_routing(
         return load_legacy_config_plane(state).await;
     };
 
-    let document: OrchestrationDocument =
-        serde_json::from_str(&plan.document).map_err(|error| {
-            ApiError::internal_logged(locale, format!("invalid published graph: {error}"))
-        })?;
-    let document = migrate_orchestration_document(document);
+    let document = read_published_document(&plan.document, locale)?;
     let compiled = document.compile().map_err(|report| {
         tracing::error!(issues = ?report.issues, "published orchestration no longer compiles");
         ApiError::bad_request("orchestration_invalid", locale)
@@ -1034,6 +1030,39 @@ async fn load_published_or_legacy_routing(
         })
         .collect();
     Ok((groups, rules, compiled.fallback))
+}
+
+/// Parse the published graph, refusing anything this build would have to
+/// reinterpret.
+///
+/// `migrate_orchestration_document` upgrades older versions, but it *also*
+/// rewrites a newer version down to the current one — unknown node kinds are
+/// dropped by serde, the remaining graph is stamped as current, and the next
+/// Apply pushes that lossy translation onto the data plane. After a downgrade
+/// (or a restore of a backup from a newer release) the honest answer is a
+/// conflict that names the situation, not a silently degraded proxy config.
+fn read_published_document(raw: &str, locale: Locale) -> Result<OrchestrationDocument, ApiError> {
+    let document: OrchestrationDocument = serde_json::from_str(raw).map_err(|error| {
+        tracing::error!(error = %error, "invalid published graph");
+        ApiError::coded(
+            axum::http::StatusCode::CONFLICT,
+            "orchestration_document_unreadable",
+            locale,
+        )
+    })?;
+    if document.version > chaos_core::orchestration::ORCHESTRATION_VERSION {
+        tracing::error!(
+            version = document.version,
+            supported = chaos_core::orchestration::ORCHESTRATION_VERSION,
+            "published graph is newer than this build; refusing to render a lossy translation"
+        );
+        return Err(ApiError::coded(
+            axum::http::StatusCode::CONFLICT,
+            "unsupported_version",
+            locale,
+        ));
+    }
+    Ok(migrate_orchestration_document(document))
 }
 
 async fn load_legacy_config_plane(
@@ -1081,10 +1110,7 @@ async fn recover_legacy_v2_plan(
     raw_document: &str,
     locale: Locale,
 ) -> Result<chaos_store::PublishedOrchestrationPlan, ApiError> {
-    let document: OrchestrationDocument = serde_json::from_str(raw_document).map_err(|error| {
-        ApiError::internal_logged(locale, format!("invalid published graph: {error}"))
-    })?;
-    let document = migrate_orchestration_document(document);
+    let document = read_published_document(raw_document, locale)?;
     let compiled = document
         .compile()
         .map_err(|_| ApiError::bad_request("orchestration_invalid", locale))?;
@@ -2171,6 +2197,40 @@ mod tests {
         assert!(groups.is_empty());
         assert!(rules.is_empty());
         assert_eq!(fallback, "direct");
+    }
+
+    /// A published graph written by a newer release must not be "migrated down"
+    /// by this build. `migrate_orchestration_document` would drop the node kinds
+    /// it does not know and stamp the rest as current — Apply would then push a
+    /// silently degraded routing table onto the data plane after a rollback.
+    #[tokio::test]
+    async fn apply_plane_refuses_a_published_graph_from_a_newer_release() {
+        let state = state().await;
+        for (document, expected) in [
+            (
+                r#"{"version":6,"nodes":[{"id":"start","type":"start","position":{"x":0,"y":0}}],"edges":[]}"#,
+                "unsupported_version",
+            ),
+            (
+                r#"{"version":5,"nodes":[{"id":"x","type":"teleport_rule","position":{"x":0,"y":0}}],"edges":[]}"#,
+                "orchestration_document_unreadable",
+            ),
+        ] {
+            let plan = chaos_store::PublishedOrchestrationPlan {
+                document: document.to_string(),
+                groups: vec![],
+                routing: vec![],
+            };
+            chaos_store::publish_orchestration_v2(&state.pool, &plan)
+                .await
+                .unwrap();
+
+            let error = load_published_or_legacy_routing(&state, Locale::En)
+                .await
+                .expect_err("a newer published graph must not be rendered by an older build");
+            assert_eq!(error.status, StatusCode::CONFLICT, "document: {document}");
+            assert_eq!(error.code, expected, "document: {document}");
+        }
     }
 
     #[tokio::test]

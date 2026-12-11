@@ -885,5 +885,8 @@
   "error.document_too_large": "编排文档超出大小限制（500 节点、1500 连线、10000 来源、128 字符 id、4096 字符匹配式）",
   "error.unsupported_version": "编排文档声明的版本高于本服务支持的版本",
   "error.too_many_attempts": "登录尝试过于频繁，请稍等一分钟后再试。",
-  "flow.planIssue.group_all_members_dead_unused": "该组的全部成员都没通过最近一次健康测试，但当前没有任何规则指向它，发布它不会影响现有流量。"
+  "flow.planIssue.group_all_members_dead_unused": "该组的全部成员都没通过最近一次健康测试，但当前没有任何规则指向它，发布它不会影响现有流量。",
+  "error.orchestration_document_unreadable": "已存储的编排文档无法被当前版本解析；请先恢复备份或重置编排，再保存任何内容",
+  "error.backup_schema_newer": "该备份由更新版本的 chaos 写入，当前版本无法恢复该备份",
+  "flow.loadBlocked": "当前编排无法打开"
 }

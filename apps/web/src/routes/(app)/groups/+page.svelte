@@ -2,7 +2,16 @@
 	import { onMount } from 'svelte';
 	import { beforeNavigate } from '$app/navigation';
 	import { interceptDirtyNavigation, requestDiscard } from '$lib/dirtyNavigation.svelte';
-	import { Boxes, ExternalLink, Pencil, Plus, Trash2, X } from '@lucide/svelte';
+	import {
+		AlertTriangle,
+		Boxes,
+		ExternalLink,
+		Pencil,
+		Plus,
+		RefreshCw,
+		Trash2,
+		X
+	} from '@lucide/svelte';
 	import {
 		ApiClientError,
 		getOrchestration,
@@ -96,8 +105,16 @@
 		return label === key ? value : label;
 	}
 
+	/**
+	 * The stored graph could not be read (unrecoverable document, or one written
+	 * by a newer release). Keep the editor shut: an empty canvas here would let
+	 * one "Save draft" blank the published routing.
+	 */
+	let loadError = $state<string | null>(null);
+
 	async function load() {
 		busy = true;
+		loadError = null;
 		try {
 			const [orchestration, nodeResult, subResult] = await Promise.all([
 				getOrchestration(),
@@ -119,12 +136,13 @@
 			formOpen = false;
 			editId = null;
 		} catch (cause) {
-			toast.error({
-				title: cause instanceof ApiClientError ? apiErrorText(cause) : t('groups.loadFailed')
-			});
+			loadError =
+				cause instanceof ApiClientError ? apiErrorText(cause) : t('groups.loadFailed');
+			toast.error({ title: loadError });
 		} finally {
 			busy = false;
-			loaded = true;
+			// Never open the editor on a failed load.
+			if (!loadError) loaded = true;
 		}
 	}
 
@@ -335,7 +353,7 @@ async function closeForm() {
 			<Button
 				variant="ghost"
 				icon={formOpen ? X : Plus}
-				disabled={busy}
+				disabled={busy || !!loadError || !loaded}
 				onclick={formOpen ? closeForm : openCreate}
 			>
 				{formOpen ? t('common.close') : t('groups.addAction')}
@@ -343,7 +361,7 @@ async function closeForm() {
 			<Button
 				variant="primary"
 				loading={busy}
-				disabled={!dirty && !formDirty}
+				disabled={!!loadError || !loaded || (!dirty && !formDirty)}
 				onclick={() => void saveDraft()}
 			>
 				{t('groups.saveDraft')}
@@ -433,7 +451,15 @@ async function closeForm() {
 		</Section>
 	{/if}
 
-	{#if !loaded}
+	{#if loadError}
+		<EmptyState icon={AlertTriangle} title={t('flow.loadBlocked')} description={loadError}>
+			{#snippet actions()}
+				<Button variant="ghost" icon={RefreshCw} disabled={busy} onclick={() => void load()}>
+					{t('common.retry')}
+				</Button>
+			{/snippet}
+		</EmptyState>
+	{:else if !loaded}
 		<LoadingState label={t('common.loading')} />
 	{:else}
 		<p class="page-hint">{t('groups.editNotice')}</p>

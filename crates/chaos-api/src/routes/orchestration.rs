@@ -227,36 +227,76 @@ async fn get_orchestration(
     user.require_scope("orchestration:read", locale)?;
     // Drafts are intentionally preferred in the editor, while runtime only ever
     // consumes META_ORCHESTRATION_FLOW (the last successful publication).
-    let raw = chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_DRAFT)
-        .await?
-        .or(chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_FLOW).await?)
-        .or(chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_FLOW_LEGACY).await?);
-    let Some(raw) = raw else {
-        return Ok(Json(OrchestrationResponse {
-            document: OrchestrationDocument::default(),
-            needs_republish: false,
-        }));
-    };
-
+    let sources = [
+        (
+            "draft",
+            chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_DRAFT).await?,
+        ),
+        (
+            "published",
+            chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_FLOW).await?,
+        ),
+        (
+            "legacy",
+            chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_FLOW_LEGACY).await?,
+        ),
+    ];
     let needs_republish =
         chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_NEEDS_REPUBLISH)
             .await?
             .as_deref()
             == Some("true");
 
-    match serde_json::from_str::<OrchestrationDocument>(&raw) {
-        Ok(document) => Ok(Json(OrchestrationResponse {
-            document: normalize_document(document),
-            needs_republish,
-        })),
-        Err(error) => {
-            tracing::error!(error = %error, "invalid persisted orchestration document");
-            Ok(Json(OrchestrationResponse {
-                document: OrchestrationDocument::default(),
-                needs_republish,
-            }))
+    // A persisted document this build cannot read must never be answered with
+    // the default skeleton. The editor would render a valid-looking empty graph
+    // (start → end → direct), `needs_republish` would be false, and the next
+    // Save/Publish from that screen would replace a working routing table with
+    // "everything direct". This is exactly what a rollback leaves behind when
+    // the previous release wrote a document with a newer schema.
+    //
+    // An unreadable *draft* is a different story from an unreadable published
+    // graph: the runtime does not consume the draft, so the editor can fall back
+    // to the published graph (which is what the data plane is running) instead
+    // of locking the operator out of the only screen that could fix it.
+    let mut last_error: Option<&str> = None;
+    for (source, raw) in sources {
+        let Some(raw) = raw else { continue };
+        match serde_json::from_str::<OrchestrationDocument>(&raw) {
+            Ok(document) if document.version > ORCHESTRATION_VERSION => {
+                tracing::error!(
+                    source,
+                    version = document.version,
+                    supported = ORCHESTRATION_VERSION,
+                    "persisted orchestration document is newer than this build"
+                );
+                last_error = Some("unsupported_version");
+            }
+            Ok(document) => {
+                if source != "draft" {
+                    tracing::warn!(
+                        source,
+                        "falling back to the published orchestration graph: the draft is unreadable"
+                    );
+                }
+                return Ok(Json(OrchestrationResponse {
+                    document: normalize_document(document),
+                    needs_republish,
+                }));
+            }
+            Err(error) => {
+                tracing::error!(source, error = %error, "invalid persisted orchestration document");
+                last_error = Some("orchestration_document_unreadable");
+            }
         }
     }
+
+    if let Some(code) = last_error {
+        return Err(ApiError::coded(StatusCode::CONFLICT, code, locale));
+    }
+    Ok(Json(OrchestrationResponse {
+        document: OrchestrationDocument::default(),
+        needs_republish,
+    }))
 }
 
 async fn put_orchestration(
@@ -2283,6 +2323,134 @@ mod tests {
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
         let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
         (status, json)
+    }
+
+    /// A corrupt *draft* must not lock the operator out of the editor: the
+    /// published graph is what the data plane runs, so it is a safe fallback.
+    /// (The reverse — unreadable *published* graph — is refused, see the test
+    /// below.)
+    #[tokio::test]
+    async fn get_orchestration_falls_back_to_the_published_graph_when_the_draft_is_corrupt() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let (app, state, key) = app_with_api_key(&["orchestration:read"]).await;
+        let published = OrchestrationDocument {
+            version: ORCHESTRATION_VERSION,
+            nodes: vec![
+                start_node(),
+                end_node(),
+                group_node(
+                    "group-published",
+                    "Published",
+                    vec![GroupSource::Node {
+                        id: "n1".into(),
+                        weight: 1,
+                    }],
+                ),
+                direct_node(),
+            ],
+            edges: vec![FlowEdge::new("end-direct", "end", "direct")],
+            viewport: chaos_core::orchestration::FlowViewport::default(),
+        };
+        chaos_store::set_meta(
+            &state.pool,
+            chaos_store::META_ORCHESTRATION_FLOW,
+            &serde_json::to_string(&published).unwrap(),
+        )
+        .await
+        .unwrap();
+        chaos_store::set_meta(
+            &state.pool,
+            chaos_store::META_ORCHESTRATION_DRAFT,
+            r#"{"version":9,"nodes":[{"id":"x","type":"quantum_rule"}]}"#,
+        )
+        .await
+        .unwrap();
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/orchestration")
+                    .header("authorization", format!("Bearer {key}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(
+            body["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|node| node["id"] == "group-published"),
+            "editor must open the published graph, got {body}"
+        );
+    }
+
+    /// A stored document this build cannot parse must come back as an explicit
+    /// 409, never as the default start/end/direct skeleton. Answering 200 with a
+    /// blank graph makes the editor look healthy after a rollback: the operator
+    /// sees no rules, `needs_republish` is false, and the next Publish replaces
+    /// the live routing with "everything direct".
+    #[tokio::test]
+    async fn get_orchestration_refuses_an_unreadable_or_newer_document() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        for (stored, expected_code) in [
+            // A node kind this build does not know: exactly what a document
+            // written by a newer release looks like after a downgrade.
+            (
+                r#"{"version":5,"nodes":[{"id":"start","type":"start","position":{"x":0.0,"y":0.0}},{"id":"future","type":"quantum_rule","position":{"x":0.0,"y":0.0}}],"edges":[]}"#,
+                "orchestration_document_unreadable",
+            ),
+            // Valid JSON, unreadable shape (truncated/edited row from an old DB).
+            (
+                r#"{"version":5,"nodes":"not-an-array"}"#,
+                "orchestration_document_unreadable",
+            ),
+            // Parses, but declares a schema newer than this binary understands.
+            (
+                r#"{"version":99,"nodes":[],"edges":[]}"#,
+                "unsupported_version",
+            ),
+        ] {
+            let (app, state, key) = app_with_api_key(&["orchestration:read"]).await;
+            // The *published* graph is what the runtime actually renders, so a
+            // bad row here is the unrecoverable case.
+            chaos_store::set_meta(&state.pool, chaos_store::META_ORCHESTRATION_FLOW, stored)
+                .await
+                .unwrap();
+
+            let res = app
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/orchestration")
+                        .header("authorization", format!("Bearer {key}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = res.status();
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            let body: serde_json::Value =
+                serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            assert_eq!(
+                status,
+                StatusCode::CONFLICT,
+                "stored document {stored} must not be replaced by a blank graph: {body}"
+            );
+            assert_eq!(body["error"]["code"], expected_code, "stored: {stored}");
+        }
     }
 
     /// A key minted for read-only monitoring must not be able to replace the
