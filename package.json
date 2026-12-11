@@ -1,6 +1,10 @@
 {
 	"name": "chaos",
 	"private": true,
+	"//engines": "The web test script uses node --experimental-strip-types, which needs >=22.6. CI pins 22; a developer on distro node 20 gets 'bad option' with no hint about why.",
+	"engines": {
+		"node": ">=22.6"
+	},
 	"scripts": {
 		"dev:web": "pnpm --dir apps/web dev",
 		"dev:api": "cargo run -p chaos-api",
