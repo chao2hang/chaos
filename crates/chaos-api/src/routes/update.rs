@@ -1,5 +1,9 @@
 //! Self-update: check GitHub releases, install packages, restart, and roll back on failure.
 
+use std::fs;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -15,6 +19,8 @@ use crate::error::ApiError;
 use crate::locale::RequestLocale;
 use crate::state::AppState;
 
+use super::backup::{snapshot_database, PrivateDir};
+
 const GITHUB_REPO: &str = "chao2hang/chaos";
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -28,8 +34,9 @@ static GITHUB_CLIENT: std::sync::LazyLock<Option<reqwest::Client>> =
 static DOWNLOAD_CLIENT: std::sync::LazyLock<Option<reqwest::Client>> =
     std::sync::LazyLock::new(|| crate::http::build_client(DOWNLOAD_TIMEOUT, USER_AGENT));
 const UPDATE_DIR: &str = "/var/lib/chaos/updates";
-const STATUS_FILE: &str = "/var/lib/chaos/update-status.json";
+pub(super) const STATUS_FILE: &str = "/var/lib/chaos/update-status.json";
 const SERVICE_NAME: &str = "chaos.service";
+const UPDATE_UNIT: &str = "chaos-self-update.service";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VersionInfo {
@@ -310,26 +317,33 @@ async fn apply_update(
             locale,
         ));
     }
-    if !cfg!(target_os = "linux") || !systemd_available() {
-        return Err(ApiError::bad_request("update_requires_systemd", locale));
-    }
-    // The rollback path restores the pre-update database snapshot with
-    // `cp -a`. After `POST /backups/restore` that snapshot would be taken from
-    // the previous inode, i.e. the data the operator just replaced — a failed
-    // update would then silently undo a successful restore. Require the restart
-    // first, exactly like `apply`.
+    // Do not strand the status or release the operation lock if the client
+    // disconnects while downloading or while handing off to systemd.
+    tokio::spawn(start_update(state, body, locale))
+        .await
+        .map_err(|error| {
+            ApiError::internal_logged(locale, format!("update task failed: {error}"))
+        })?
+}
+
+async fn start_update(
+    state: AppState,
+    body: ApplyUpdateRequest,
+    locale: chaos_i18n::Locale,
+) -> Result<Json<ApplyUpdateResponse>, ApiError> {
+    // Same lock order as restore. Check for a stale pool only after obtaining
+    // the shared operation lock, so restore cannot slip between the two.
+    let _operation = state
+        .update_lock
+        .try_lock()
+        .map_err(|_| ApiError::conflict("update_in_progress", locale))?;
     if state.database_replaced() {
         return Err(ApiError::conflict("database_restart_required", locale));
     }
-
-    let _guard = state.update_lock.lock().await;
-    let status = read_status().await;
-    if matches!(
-        status.phase.as_str(),
-        "downloading" | "installing" | "restarting" | "verifying"
-    ) {
-        return Err(ApiError::conflict("update_in_progress", locale));
+    if !cfg!(target_os = "linux") || !systemd_available() {
+        return Err(ApiError::bad_request("update_requires_systemd", locale));
     }
+    require_idle_status(Path::new(STATUS_FILE), locale).await?;
 
     let release = fetch_latest_release(locale).await?;
     let latest_version = release.tag_name.trim_start_matches('v').to_string();
@@ -346,76 +360,62 @@ async fn apply_update(
         _ => return Err(ApiError::bad_request("update_asset_not_found", locale)),
     };
     let checksum_url = select_checksum(&release.assets);
-    ensure_update_dir(locale)?;
-    let deb_path = PathBuf::from(UPDATE_DIR).join(&asset_name);
-    let started_at = chaos_store::now_rfc3339();
-    write_status(&UpdateStatus {
+    let mut status = UpdateStatus {
         phase: "downloading".into(),
         target_version: Some(target.clone()),
-        message: Some(format!("Downloading {}", asset_name)),
-        started_at: Some(started_at.clone()),
+        message: Some(format!("Downloading {asset_name}")),
+        started_at: Some(chaos_store::now_rfc3339()),
         finished_at: None,
-    })?;
+    };
+    write_status(Path::new(STATUS_FILE), &status)
+        .map_err(|error| ApiError::internal_logged(locale, error))?;
 
-    if let Err(err) = download_file(&download_url, &deb_path).await {
-        write_status(&UpdateStatus {
-            phase: "failed".into(),
-            target_version: Some(target),
-            message: Some(err.clone()),
-            started_at: Some(started_at),
-            finished_at: Some(chaos_store::now_rfc3339()),
-        })?;
-        return Err(ApiError::internal_logged(locale, err));
-    }
-
-    if let Some(url) = checksum_url {
-        if let Err(err) = verify_checksum(&deb_path, &asset_name, &url).await {
-            write_status(&UpdateStatus {
-                phase: "failed".into(),
-                target_version: Some(target),
-                message: Some(err.clone()),
-                started_at: Some(started_at),
-                finished_at: Some(chaos_store::now_rfc3339()),
-            })?;
-            return Err(ApiError::internal_logged(locale, err));
+    let result = async {
+        fs::create_dir_all(UPDATE_DIR)
+            .map_err(|error| format!("create update directory: {error}"))?;
+        let mut attempt = PrivateDir::new(Path::new(UPDATE_DIR), "attempt-")
+            .map_err(|error| format!("create update attempt: {error}"))?;
+        // No path or shell source is derived from release asset names.
+        let package = attempt.path().join("package.deb");
+        download_file(&download_url, &package).await?;
+        if let Some(url) = checksum_url {
+            verify_checksum(&package, &asset_name, &url).await?;
         }
-    }
 
-    // Snapshot the database before the new release touches it. The installer
-    // starts the new binary, which runs any new migration; if the health check
-    // then fails, the rollback restores the *previous binary*, and that build
-    // cannot open a database migrated by a newer release (sqlx `VersionMissing`,
-    // crash loop). Rolling the database back with the binary is the only way the
-    // automatic rollback can actually work.
-    let db_snapshot = PathBuf::from(UPDATE_DIR).join("pre-update.db");
-    if let Some(db) = database_path_if_exists() {
-        let _ = std::fs::remove_file(&db_snapshot);
-        if let Err(error) =
-            crate::routes::backup::snapshot_database(&state.pool, &db_snapshot).await
-        {
-            tracing::warn!(path = %db.display(), %error, "failed to snapshot the database before an update");
-        } else {
-            tracing::info!(path = %db_snapshot.display(), "snapshotted the database before an update");
-        }
+        let _runtime = state.runtime_lock.lock().await;
+        let db = prepare_update_snapshot(&state.pool, attempt.path()).await?;
+        let script = attempt.path().join("apply-update.sh");
+        fs::write(&script, UPDATE_SCRIPT)
+            .map_err(|error| format!("write update helper: {error}"))?;
+        let target_json = serde_json::to_string(&target).map_err(|error| error.to_string())?;
+        let start_json =
+            serde_json::to_string(&status.started_at).map_err(|error| error.to_string())?;
+        write_helper_inputs(attempt.path(), db.as_deref(), &target_json, &start_json)?;
+        status.phase = "installing".into();
+        status.message = Some("Installing update and restarting service".into());
+        write_status(Path::new(STATUS_FILE), &status)?;
+        spawn_update_service(&script, attempt.path()).await?;
+        // The helper now owns these files. Keep them if installation/rollback
+        // fails so an operator can recover manually.
+        attempt.keep();
+        Ok::<_, String>(())
     }
+    .await;
 
-    let script = make_update_script(&deb_path, &asset_name, &target, &started_at);
-    let script_path = PathBuf::from(UPDATE_DIR).join("apply-update.sh");
-    write_script(&script_path, &script)?;
-    spawn_detached_update(&script_path)
-        .map_err(|err| ApiError::internal_logged(locale, format!("spawn update helper: {err}")))?;
+    if let Err(error) = result {
+        status.phase = "failed".into();
+        status.message = Some(error.clone());
+        status.finished_at = Some(chaos_store::now_rfc3339());
+        write_status(Path::new(STATUS_FILE), &status)
+            .map_err(|err| ApiError::internal_logged(locale, err))?;
+        return Err(ApiError::internal_logged(locale, error));
+    }
 
     Ok(Json(ApplyUpdateResponse {
         ok: true,
         message: "Update started; chaos will restart shortly.".into(),
         restart_required: true,
-        status: UpdateStatus {
-            phase: "installing".into(),
-            target_version: Some(target),
-            message: Some("Installing update and restarting service".into()),
-            started_at: Some(started_at),
-            finished_at: None,
-        },
+        status,
     }))
 }
 
@@ -582,224 +582,236 @@ async fn stream_to_file(client: &reqwest::Client, url: &str, dest: &Path) -> Res
     Ok(())
 }
 
-fn ensure_update_dir(locale: chaos_i18n::Locale) -> Result<(), ApiError> {
-    std::fs::create_dir_all(UPDATE_DIR)
-        .map_err(|err| ApiError::internal_logged(locale, format!("create update dir: {err}")))
+async fn load_status(path: &Path) -> io::Result<UpdateStatus> {
+    match tokio::fs::read(path).await {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(UpdateStatus::default()),
+        Err(error) => Err(error),
+    }
 }
 
-/// The update status file, or the default "idle" state when absent/unreadable.
-///
-/// Reads with `tokio::fs` for the same reason as the release cache: this is
-/// reached from request handlers.
 async fn read_status() -> UpdateStatus {
-    match tokio::fs::read(STATUS_FILE).await {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
-        Err(_) => UpdateStatus::default(),
-    }
+    load_status(Path::new(STATUS_FILE))
+        .await
+        .unwrap_or_default()
 }
 
-fn write_status(status: &UpdateStatus) -> Result<(), ApiError> {
-    if let Some(parent) = Path::new(STATUS_FILE).parent() {
-        std::fs::create_dir_all(parent).ok();
-    }
-    let bytes = serde_json::to_vec_pretty(status).map_err(|err| {
-        ApiError::internal_logged(chaos_i18n::Locale::En, format!("serialize status: {err}"))
+pub(super) async fn require_idle_status(
+    path: &Path,
+    locale: chaos_i18n::Locale,
+) -> Result<(), ApiError> {
+    let status = load_status(path).await.map_err(|error| {
+        ApiError::internal_logged(locale, format!("read update status: {error}"))
     })?;
-    std::fs::write(STATUS_FILE, bytes).map_err(|err| {
-        ApiError::internal_logged(chaos_i18n::Locale::En, format!("write status: {err}"))
-    })
-}
-
-fn write_script(path: &Path, content: &str) -> Result<(), ApiError> {
-    std::fs::write(path, content)
-        .map_err(|err| ApiError::internal_logged(chaos_i18n::Locale::En, err))?;
-    set_executable(path)?;
+    if !matches!(
+        status.phase.as_str(),
+        "idle" | "failed" | "rolled_back" | "completed"
+    ) {
+        return Err(ApiError::conflict("update_in_progress", locale));
+    }
     Ok(())
 }
 
-fn set_executable(path: &Path) -> Result<(), ApiError> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = std::fs::Permissions::from_mode(0o700);
-    std::fs::set_permissions(path, mode)
-        .map_err(|err| ApiError::internal_logged(chaos_i18n::Locale::En, err))
+pub(super) fn write_status(path: &Path, status: &UpdateStatus) -> Result<(), String> {
+    use std::io::Write;
+    let write = || -> io::Result<()> {
+        let parent = path.parent().expect("status file has a parent");
+        fs::create_dir_all(parent)?;
+        let stage = PrivateDir::new(parent, ".update-status-")?;
+        let tmp = stage.path().join("status.json");
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        serde_json::to_writer(&mut file, status)?;
+        file.sync_all()?;
+        fs::rename(tmp, path)?;
+        fs::File::open(parent)?.sync_all()
+    };
+    write().map_err(|error| format!("persist update status: {error}"))
 }
 
-/// The SQLite file this process reads, when it actually points at a file.
-fn database_path_if_exists() -> Option<PathBuf> {
-    let path = crate::routes::backup::db_path();
-    path.is_file().then_some(path)
+/// A file-backed database always requires its own successful snapshot. The
+/// caller must not launch systemd if resolving, creating or securing it fails.
+async fn prepare_update_snapshot(
+    pool: &sqlx::SqlitePool,
+    attempt: &Path,
+) -> Result<Option<PathBuf>, String> {
+    let db = chaos_store::database_file(pool)
+        .await
+        .map_err(|error| format!("{error:#}"))?;
+    if db.is_some() {
+        snapshot_database(pool, &attempt.join("pre-update.db")).await?;
+    }
+    Ok(db)
 }
 
 fn systemd_available() -> bool {
-    which("systemctl")
+    Path::new("/usr/bin/systemd-run").is_file() && Path::new("/usr/bin/systemctl").is_file()
 }
 
-fn which(program: &str) -> bool {
-    std::env::var_os("PATH")
-        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(program).is_file()))
+// systemd can expand `$` in ExecStart arguments (and Debian 12 predates
+// --expand-environment=no). Pass only fixed and generated safe arguments;
+// the helper reads these values as data, never as shell source.
+fn write_helper_inputs(
+    attempt: &Path,
+    db: Option<&Path>,
+    target_json: &str,
+    start_json: &str,
+) -> Result<(), String> {
+    let mut db_path = db
+        .map(|path| path.as_os_str().as_bytes().to_vec())
+        .unwrap_or_default();
+    // Trailing sentinel preserves even trailing newlines in shell command substitution.
+    db_path.push(b'.');
+    fs::write(attempt.join("database-path"), db_path)
+        .and_then(|()| fs::write(attempt.join("target.json"), target_json))
+        .and_then(|()| fs::write(attempt.join("started.json"), start_json))
+        .map_err(|error| format!("write update helper inputs: {error}"))
 }
 
-/// Start the update script in its own session so it survives the API restart
-/// it is about to trigger.
-fn spawn_detached_update(script: &Path) -> Result<(), String> {
-    use std::process::Stdio;
-
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(PathBuf::from(UPDATE_DIR).join("update.log"))
-        .map_err(|err| format!("open update log: {err}"))?;
-
-    let err = log.try_clone().map_err(|err| format!("clone log: {err}"))?;
-    let mut cmd = tokio::process::Command::new("/bin/sh");
-    cmd.arg(script)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(err))
-        .kill_on_drop(false);
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
+/// Start a service on the system manager, not a process/session/scope in
+/// chaos.service's cgroup. The *old* package's prerm stops chaos.service.
+/// Do not wait for the helper to finish, only for systemd to start it.
+async fn spawn_update_service(script: &Path, attempt: &Path) -> Result<(), String> {
+    let output = tokio::process::Command::new("/usr/bin/systemd-run")
+        .arg("--system")
+        .arg(format!("--unit={UPDATE_UNIT}"))
+        .args(["--collect", "--property=Type=exec", "--", "/bin/sh"])
+        .arg(script)
+        .arg(attempt)
+        .arg(STATUS_FILE)
+        .arg(SERVICE_NAME)
+        .arg("/usr/lib/chaos")
+        .arg("/usr/share/chaos/web")
+        .output()
+        .await
+        .map_err(|error| format!("launch update service: {error}"))?;
+    if !output.status.success() {
+        return Err(format!(
+            "launch update service: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
     }
-    cmd.spawn().map_err(|err| format!("spawn helper: {err}"))?;
     Ok(())
 }
 
-fn make_update_script(deb_path: &Path, asset_name: &str, target: &str, started_at: &str) -> String {
-    let pkg_dir = "/usr/lib/chaos";
-    let web_dir = "/usr/share/chaos/web";
-    let backup_root = format!("{UPDATE_DIR}/backup/{target}-{started_at}");
-    let db_path = crate::routes::backup::db_path().display().to_string();
-    let db_snapshot = PathBuf::from(UPDATE_DIR)
-        .join("pre-update.db")
-        .display()
-        .to_string();
-    let deb_path = deb_path.display();
-    let update_dir = UPDATE_DIR;
-    let status_file = STATUS_FILE;
-    let service = SERVICE_NAME;
-
-    format!(
-        r#"#!/bin/sh
+const UPDATE_SCRIPT: &str = r#"#!/bin/sh
 set -eu
-UPDATE_DIR="{update_dir}"
-STATUS_FILE="{status_file}"
-SERVICE="{service}"
-TARGET="{target}"
-DEB="{deb_path}"
-ASSET="{asset_name}"
-BACKUP_DIR="{backup_root}"
-PKG_DIR="{pkg_dir}"
-WEB_DIR="{web_dir}"
-DB_PATH="{db_path}"
-DB_SNAPSHOT="{db_snapshot}"
+umask 077
+ATTEMPT=$1
+STATUS_FILE=$2
+SERVICE=$3
+PKG_DIR=$4
+WEB_DIR=$5
+DB_PATH=''
+TARGET_JSON=null
+START_JSON=null
+DEB="$ATTEMPT/package.deb"
+BACKUP_DIR="$ATTEMPT/backup"
+DB_SNAPSHOT="$ATTEMPT/pre-update.db"
+DB_STAGE=''
+FINAL_PHASE=failed
+FINAL_MESSAGE='Update helper failed; see the systemd journal'
 
-write_status() {{
-  phase="$1"
-  message="$2"
-  finished="$3"
-  finished_json="null"
-  if [ -n "$finished" ]; then
-    finished_json="\"$finished\""
+write_status() {
+  # Only fixed strings and already encoded JSON go into this document. The
+  # temp file is under ATTEMPT, on the same filesystem as the status file.
+  printf '{"phase":"%s","target_version":%s,"message":"%s","started_at":%s,"finished_at":%s}\n' \
+    "$1" "$TARGET_JSON" "$2" "$START_JSON" "$3" > "$ATTEMPT/status.tmp" &&
+    mv -f -- "$ATTEMPT/status.tmp" "$STATUS_FILE"
+}
+
+finish() {
+  result=$?
+  trap - EXIT
+  if [ -n "$DB_STAGE" ]; then rm -f -- "$DB_STAGE" || true; fi
+  finished=$(date -Iseconds) || finished='unknown'
+  if ! write_status "$FINAL_PHASE" "$FINAL_MESSAGE" "\"$finished\""; then
+    exit 1
   fi
-  cat > "$STATUS_FILE" <<EOF
-{{
-  "phase": "$phase",
-  "target_version": "$TARGET",
-  "message": "$message",
-  "started_at": "{started_at}",
-  "finished_at": $finished_json
-}}
-EOF
-}}
+  if [ "$FINAL_PHASE" = completed ]; then rm -rf -- "$ATTEMPT"; fi
+  exit "$result"
+}
+trap finish EXIT
 
-cleanup_artifacts() {{
-  # The downloaded package and the rollback snapshot are only needed until the
-  # new version passes its health check. Keeping them forever accumulated
-  # roughly 40 MB per update on hosts with limited disk.
-  rm -f "$DEB" "$DB_SNAPSHOT"
-  rm -rf "$BACKUP_DIR" "$UPDATE_DIR/backup"
-  # Sweep packages left behind by earlier attempts, including ones from
-  # versions that predate this cleanup.
-  find "$UPDATE_DIR" -maxdepth 1 -type f -name 'chaos_*.deb' -exec rm -f {{}} + 2>/dev/null || true
-}}
+restore_database() {
+  [ -n "$DB_PATH" ] || return 0
+  # Stage beside the destination so installation is a same-filesystem rename.
+  # Never open the destination or remove its sidecars if copying fails.
+  DB_STAGE=$(mktemp -- "${DB_PATH}.rollback.XXXXXXXX") &&
+    cat -- "$DB_SNAPSHOT" > "$DB_STAGE" &&
+    rm -f -- "$DB_PATH-wal" "$DB_PATH-shm" "$DB_PATH-journal" &&
+    mv -fT -- "$DB_STAGE" "$DB_PATH" || return 1
+  DB_STAGE=''
+}
 
-restore_database() {{
-  # The new release may have migrated the database before its health check
-  # failed. The previous binary refuses to start on a schema it does not know,
-  # so the database goes back with the binary — otherwise the "automatic
-  # rollback" leaves chaos in a crash loop.
-  if [ -f "$DB_SNAPSHOT" ] && [ -n "$DB_PATH" ]; then
-    rm -f "$DB_PATH-wal" "$DB_PATH-shm" "$DB_PATH-journal"
-    cp -a "$DB_SNAPSHOT" "$DB_PATH"
-    rm -f "$DB_PATH-wal" "$DB_PATH-shm" "$DB_PATH-journal"
-    chmod 600 "$DB_PATH" 2>/dev/null || true
+restore_backup() {
+  cp -a -- "$BACKUP_DIR/lib/." "$PKG_DIR/" &&
+    rm -rf -- "$WEB_DIR" && cp -a -- "$BACKUP_DIR/web" "$WEB_DIR"
+}
+
+rollback() {
+  echo "$1; rolling back" >&2
+  # Remain busy during rollback, including while the old service starts.
+  write_status "restarting" "Rolling back update" null || true
+  if ! systemctl stop "$SERVICE"; then
+    FINAL_MESSAGE='Rollback could not stop chaos; recovery files retained'
+  elif ! restore_backup || ! restore_database; then
+    FINAL_MESSAGE='Rollback could not restore files; recovery files retained'
+  elif ! systemctl restart "$SERVICE"; then
+    FINAL_MESSAGE='Previous files restored, but chaos could not restart'
+  else
+    FINAL_PHASE=rolled_back
+    FINAL_MESSAGE='Update failed; previous version restored and restarted'
   fi
-}}
+  exit 1
+}
 
-restore_backup() {{
-  if [ -f "$BACKUP_DIR/chaos-api" ]; then
-    cp -a "$BACKUP_DIR/chaos-api" "$PKG_DIR/bin/chaos-api"
-  fi
-  if [ -f "$BACKUP_DIR/chaos-prober" ]; then
-    cp -a "$BACKUP_DIR/chaos-prober" "$PKG_DIR/bin/chaos-prober"
-  fi
-  if [ -d "$BACKUP_DIR/web" ]; then
-    rm -rf "$WEB_DIR"
-    cp -a "$BACKUP_DIR/web" "$WEB_DIR"
-  fi
-}}
-
-write_status "installing" "Backing up current installation" ""
-mkdir -p "$BACKUP_DIR/web"
-[ -f "$PKG_DIR/bin/chaos-api" ] && cp -a "$PKG_DIR/bin/chaos-api" "$BACKUP_DIR/chaos-api"
-[ -f "$PKG_DIR/bin/chaos-prober" ] && cp -a "$PKG_DIR/bin/chaos-prober" "$BACKUP_DIR/chaos-prober"
-[ -d "$WEB_DIR" ] && cp -a "$WEB_DIR/." "$BACKUP_DIR/web/"
-
-write_status "installing" "Installing $ASSET" ""
-if ! dpkg -i "$DEB"; then
-  write_status "failed" "dpkg install failed" "$(date -Iseconds)"
-  systemctl stop "$SERVICE" || true
-  restore_backup
-  restore_database
-  systemctl restart "$SERVICE" || true
-  write_status "rolled_back" "Install failed; previous version restored" "$(date -Iseconds)"
+DB_PATH=$(cat -- "$ATTEMPT/database-path")
+DB_PATH=${DB_PATH%.}
+TARGET_JSON=$(cat -- "$ATTEMPT/target.json")
+START_JSON=$(cat -- "$ATTEMPT/started.json")
+write_status "installing" "Backing up current installation" null
+# No package changes before every rollback input is available.
+if [ -n "$DB_PATH" ] && ! test -s "$DB_SNAPSHOT"; then
+  FINAL_MESSAGE='Required pre-update database snapshot is missing'
   exit 1
 fi
+mkdir -- "$BACKUP_DIR"
+cp -a -- "$PKG_DIR" "$BACKUP_DIR/lib"
+cp -a -- "$WEB_DIR" "$BACKUP_DIR/web"
 
-write_status "restarting" "Restarting chaos service" ""
-systemctl restart "$SERVICE"
+write_status "installing" "Installing package" null
+if ! dpkg -i "$DEB"; then
+  rollback 'Package installation failed'
+fi
 
-write_status "verifying" "Waiting for health check" ""
+# Status writes after dpkg starts are best effort: a status I/O error must
+# not skip restart or rollback, and the last durable phase is still busy.
+write_status "restarting" "Restarting chaos service" null || true
+if ! systemctl restart "$SERVICE"; then
+  rollback 'Updated service could not restart'
+fi
+
+write_status "verifying" "Waiting for health check" null || true
 i=0
 while [ "$i" -lt 20 ]; do
   i=$((i + 1))
   sleep 2
   if health=$(curl -fsS --max-time 3 "http://127.0.0.1:2030/api/v1/health" 2>/dev/null); then
     case "$health" in
-      *"\"api_version\":\"$TARGET\""*)
-        write_status "completed" "Update completed and health check passed" "$(date -Iseconds)"
-        cleanup_artifacts
+      *"\"api_version\":$TARGET_JSON"*)
+        FINAL_PHASE=completed
+        FINAL_MESSAGE='Update completed and health check passed'
         exit 0
         ;;
     esac
   fi
 done
-
-write_status "failed" "Health check failed after update; rolling back" "$(date -Iseconds)"
-systemctl stop "$SERVICE" || true
-restore_backup
-restore_database
-systemctl restart "$SERVICE" || true
-write_status "rolled_back" "Health check failed; previous version and database restored" "$(date -Iseconds)"
-exit 1
-"#
-    )
-}
+rollback 'Updated service failed its health check'
+"#;
 
 fn read_dae_version() -> Option<String> {
     let bin = chaos_dae::resolve_dae_bin()?;
@@ -852,53 +864,173 @@ mod tests {
         assert!(url.unwrap().starts_with("https://example/"));
     }
 
-    /// The rollback has to restore the database, not only the binaries: the
-    /// new release may have applied a migration, and the previous binary cannot
-    /// open that schema (`VersionMissing` → crash loop). This is the difference
-    /// between "rolled back" and "rollback left chaos dead".
-    #[test]
-    fn update_script_rolls_back_the_database_too() {
-        let script = make_update_script(
-            Path::new("/var/lib/chaos/updates/chaos_0.2.0_amd64.deb"),
-            "chaos_0.2.0_amd64.deb",
-            "0.2.0",
-            "2026-12-11T08:00:00Z",
-        );
-        assert!(script.contains("DB_SNAPSHOT=\"/var/lib/chaos/updates/pre-update.db\""));
-        assert!(
-            script.contains("cp -a \"$DB_SNAPSHOT\" \"$DB_PATH\""),
-            "rollback must copy the snapshot back over the live database"
-        );
-        assert!(
-            script.contains("rm -f \"$DB_PATH-wal\" \"$DB_PATH-shm\" \"$DB_PATH-journal\""),
-            "a stale WAL/journal would replay into the restored file"
-        );
-        // Both rollback paths (dpkg failure, health-check failure) must restore.
-        assert_eq!(
-            script.matches("restore_database").count(),
-            3,
-            "definition + two call sites"
-        );
-        // A successful update drops the snapshot instead of leaving a second
-        // copy of the password database on disk.
-        assert!(script.contains("rm -f \"$DEB\" \"$DB_SNAPSHOT\""));
+    #[tokio::test]
+    async fn update_snapshot_is_private_per_attempt_and_errors_for_file_databases() {
+        use std::os::unix::fs::PermissionsExt;
 
-        // And the generated sh must at least parse.
-        let dir = std::env::temp_dir().join(format!("chaos-update-script-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("apply-update.sh");
-        std::fs::write(&path, &script).unwrap();
-        let status = std::process::Command::new("/bin/sh")
-            .arg("-n")
-            .arg(&path)
-            .status()
-            .expect("run sh -n");
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(
-            status.success(),
-            "generated update script has a syntax error"
+        let dir = PrivateDir::new(&std::env::temp_dir(), "chaos-update-snapshot-").unwrap();
+        let db = dir.path().join("live.db");
+        let pool = sqlx::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(&db)
+                .create_if_missing(true),
+        )
+        .await
+        .unwrap();
+        let first = PrivateDir::new(dir.path(), "attempt-").unwrap();
+        let second = PrivateDir::new(dir.path(), "attempt-").unwrap();
+        assert_ne!(first.path(), second.path());
+        assert_eq!(
+            prepare_update_snapshot(&pool, first.path()).await.unwrap(),
+            Some(db.canonicalize().unwrap())
         );
+        let snapshot = first.path().join("pre-update.db");
+        assert_eq!(
+            fs::metadata(snapshot).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(first.path()).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let collision = second.path().join("pre-update.db");
+        fs::write(&collision, b"stale snapshot").unwrap();
+        assert!(prepare_update_snapshot(&pool, second.path()).await.is_err());
+        assert_eq!(fs::read(collision).unwrap(), b"stale snapshot");
+        pool.close().await;
+
+        let memory = chaos_store::connect("sqlite://ephemeral?mode=memory")
+            .await
+            .unwrap();
+        assert_eq!(
+            prepare_update_snapshot(&memory, second.path())
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn corrupt_status_does_not_unlock_update_or_restore() {
+        let dir = PrivateDir::new(&std::env::temp_dir(), "chaos-update-status-").unwrap();
+        let path = dir.path().join("status.json");
+        let locale = chaos_i18n::Locale::En;
+        require_idle_status(&path, locale).await.unwrap();
+        fs::write(&path, b"{").unwrap();
+        assert!(require_idle_status(&path, locale).await.is_err());
+    }
+
+    #[test]
+    fn update_script_handles_restart_install_and_snapshot_failures_without_live_services() {
+        for (scenario, expected_phase) in [
+            ("new_restart_fails", "rolled_back"),
+            ("dpkg_fails", "rolled_back"),
+            ("old_restart_fails", "failed"),
+            ("missing_snapshot", "failed"),
+            ("health_fails", "rolled_back"),
+            ("healthy", "completed"),
+        ] {
+            let dir = PrivateDir::new(&std::env::temp_dir(), "chaos-update-script-").unwrap();
+            let attempt = PrivateDir::new(dir.path(), "attempt-").unwrap();
+            let scripts = dir.path().join("scripts");
+            let pkg = dir.path().join("package");
+            let web = dir.path().join("web");
+            let status = dir.path().join("status.json");
+            let events = dir.path().join("events");
+            // Literal shell metacharacters and a trailing newline must survive
+            // the handoff without ever being interpreted as shell code.
+            let db = dir.path().join("state $(untrusted) $var %n\n");
+            for folder in [&scripts, &pkg, &web] {
+                fs::create_dir(folder).unwrap();
+            }
+            fs::write(pkg.join("api"), b"old api").unwrap();
+            fs::write(web.join("index"), b"old web").unwrap();
+            fs::write(&db, b"old database").unwrap();
+            let mut sidecar = db.as_os_str().to_os_string();
+            sidecar.push("-wal");
+            let sidecar = PathBuf::from(sidecar);
+            let script = attempt.path().join("apply-update.sh");
+            fs::write(&script, UPDATE_SCRIPT).unwrap();
+            if scenario != "missing_snapshot" {
+                fs::write(attempt.path().join("pre-update.db"), b"old database").unwrap();
+            }
+            write_helper_inputs(
+                attempt.path(),
+                Some(&db),
+                r#""0.2.0""#,
+                r#""2026-01-01T00:00:00Z""#,
+            )
+            .unwrap();
+            // Test only the actual shell helper, using fake package/service
+            // commands and a temp installation. No real systemd or dpkg calls.
+            for (name, body) in [
+                (
+                    "dpkg",
+                    r#"printf 'dpkg\n' >> "$EVENTS"
+printf 'new api' > "$PKG/api"
+printf 'new web' > "$WEB/index"
+printf 'new database' > "$DB"
+printf 'stale WAL' > "$DB-wal"
+[ "$SCENARIO" != dpkg_fails ]"#,
+                ),
+                (
+                    "systemctl",
+                    r#"printf '%s\n' "$1" >> "$EVENTS"
+if [ "$1" = restart ]; then
+  if [ "$SCENARIO" = old_restart_fails ]; then exit 1; fi
+  if [ "$SCENARIO" = new_restart_fails ] && [ "$(cat "$PKG/api")" = 'new api' ]; then exit 1; fi
+fi"#,
+                ),
+                (
+                    "curl",
+                    r#"[ "$SCENARIO" != health_fails ] || exit 1
+printf '{"api_version":"0.2.0"}\n'"#,
+                ),
+                ("sleep", "exit 0"),
+            ] {
+                use std::os::unix::fs::PermissionsExt;
+                let fake = scripts.join(name);
+                fs::write(&fake, format!("#!/bin/sh\n{body}\n")).unwrap();
+                fs::set_permissions(fake, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let path = std::env::join_paths(
+                std::iter::once(scripts)
+                    .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+            )
+            .unwrap();
+            let result = std::process::Command::new("/bin/sh")
+                .arg(script)
+                .arg(attempt.path())
+                .arg(&status)
+                .arg(SERVICE_NAME)
+                .arg(&pkg)
+                .arg(&web)
+                .env("PATH", path)
+                .env("EVENTS", &events)
+                .env("PKG", &pkg)
+                .env("WEB", &web)
+                .env("DB", &db)
+                .env("SCENARIO", scenario)
+                .output()
+                .unwrap();
+            let status: UpdateStatus = serde_json::from_slice(&fs::read(status).unwrap()).unwrap();
+            assert_eq!(status.phase, expected_phase, "{scenario}: {:?}", result);
+            assert_eq!(result.status.success(), scenario == "healthy");
+            assert_eq!(attempt.path().exists(), scenario != "healthy");
+            if scenario == "missing_snapshot" {
+                assert!(!events.exists(), "must not invoke dpkg or systemctl");
+            } else if scenario == "healthy" {
+                assert_eq!(fs::read(&db).unwrap(), b"new database");
+            } else {
+                assert_eq!(fs::read(&db).unwrap(), b"old database");
+                assert_eq!(fs::read(pkg.join("api")).unwrap(), b"old api");
+                assert_eq!(fs::read(web.join("index")).unwrap(), b"old web");
+                assert!(!sidecar.exists());
+                assert!(fs::read_to_string(events)
+                    .unwrap()
+                    .ends_with("stop\nrestart\n"));
+            }
+        }
     }
 
     #[test]

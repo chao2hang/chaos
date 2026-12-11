@@ -594,6 +594,7 @@ function migrateDomains(
 	}
 
 	async function saveDraft() {
+		if (loadError || !loaded || busy) return;
 		busy = 'save';
 		try {
 			const saved = await putOrchestration(currentDocument());
@@ -610,6 +611,7 @@ function migrateDomains(
 	}
 
 	async function publishAndApply() {
+		if (loadError || !loaded || busy) return;
 		if (!validation.dae_compatible) {
 			toast.error({
 				title: validation.issues

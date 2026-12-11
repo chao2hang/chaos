@@ -288,14 +288,15 @@ async fn import_nodes(
 
     if chaos_core::geoip::enabled() && !geo_pairs.is_empty() {
         let geo = chaos_core::geoip::batch_lookup_country(&geo_pairs).await;
-        for (node_id, cc) in &geo {
-            let _ = chaos_store::update_node_country_code(&state.pool, node_id, cc).await;
-        }
-        // Patch country_code into response DTOs.
         for r in &mut results {
             if let ImportItemResult::Ok { node, .. } = r {
-                if let Some(cc) = geo.get(&node.id) {
-                    node.country_code = Some(cc.clone());
+                if let Some((address, cc)) = node.address.as_deref().zip(geo.get(&node.id)) {
+                    if chaos_store::update_node_country_code(&state.pool, &node.id, address, cc)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        node.country_code = Some(cc.clone());
+                    }
                 }
             }
         }
@@ -320,6 +321,7 @@ async fn update_node_handler(
         .ok_or_else(|| ApiError::bad_request("unrecognized_scheme", locale))?;
     let address = chaos_core::link::detect_address(raw);
 
+    let _runtime_guard = state.runtime_lock.lock().await;
     let existing = get_node(&state.pool, &id)
         .await?
         .ok_or_else(|| ApiError::not_found("not_found", locale))?;
@@ -353,8 +355,6 @@ async fn update_node_handler(
     let previous_tag = existing.tag.clone();
     let tag_changed = previous_tag.as_deref() != tag_owned.as_deref();
 
-    let _runtime_guard = state.runtime_lock.lock().await;
-
     let node = update_node(
         &state.pool,
         &id,
@@ -382,11 +382,8 @@ async fn update_node_handler(
             dto.tag.as_deref(),
         )
         .await?;
-    } else if tag_changed {
-        // A tag-only edit has no link change to trip the block above, but a
-        // tag-filtered source group selects its members from `nodes.tag`: the
-        // published plan keeps the old member list, so the node can silently
-        // leave (or join) a live group. Republishing is required either way.
+    }
+    if tag_changed {
         let touched = published_tag_group_membership_changed(
             &state,
             &[previous_tag.as_deref(), dto.tag.as_deref()],
@@ -406,10 +403,15 @@ async fn update_node_handler(
 
     if address_changed && chaos_core::geoip::enabled() {
         if let Some(addr) = dto.address.clone() {
-            let geo = chaos_core::geoip::batch_lookup_country(&[(dto.id.clone(), addr)]).await;
+            let geo =
+                chaos_core::geoip::batch_lookup_country(&[(dto.id.clone(), addr.clone())]).await;
             if let Some(cc) = geo.get(&dto.id) {
-                let _ = chaos_store::update_node_country_code(&state.pool, &dto.id, cc).await;
-                dto.country_code = Some(cc.clone());
+                if chaos_store::update_node_country_code(&state.pool, &dto.id, &addr, cc)
+                    .await
+                    .unwrap_or(false)
+                {
+                    dto.country_code = Some(cc.clone());
+                }
             }
         }
     }
@@ -996,7 +998,7 @@ mod tests {
                     .header("authorization", format!("Bearer {token}"))
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        r#"{"links":[{"link":"ss://YWVzLTI1Ni1nY206cGFzc0AxLjIuMy40OjgzODg="}]}"#,
+                        r#"{"links":[{"link":"ss://onlybase64"},{"link":"trojan://test@example.invalid:0"}]}"#,
                     ))
                     .unwrap(),
             )
@@ -1005,10 +1007,13 @@ mod tests {
         assert_eq!(import.status(), StatusCode::OK);
         let body = json_body(import).await;
         assert_eq!(body["results"][0]["ok"], true);
-        let warnings = body["results"][0]["node"]["warnings"]
-            .as_array()
-            .expect("unrenderable host must warn");
-        assert_eq!(warnings[0]["code"], "node_bypass_unavailable");
+        for result in body["results"].as_array().unwrap() {
+            assert_eq!(result["ok"], true);
+            assert_eq!(
+                result["node"]["warnings"][0]["code"],
+                "node_bypass_unavailable"
+            );
+        }
     }
 
     #[tokio::test]

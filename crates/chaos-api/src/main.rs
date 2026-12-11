@@ -339,48 +339,23 @@ async fn refresh_due_subscriptions(state: &AppState) -> anyhow::Result<()> {
     tracing::info!(count = due.len(), "auto-refreshing subscriptions");
 
     for sub in due {
-        // Subscription URLs embed their access token in the path, so log a
-        // redacted form (host only) instead of the credential-bearing URL.
-        tracing::info!(
-            id = %sub.id,
-            url = %chaos_core::subscription::redact_subscription_url_for_log(&sub.url),
-            "refreshing subscription"
-        );
-        match fetch_and_replace_subscription(state, &sub).await {
-            Ok(node_count) => {
+        match crate::routes::subscriptions::refresh_due_subscription_nodes(
+            state,
+            &sub.id,
+            chaos_i18n::Locale::En,
+        )
+        .await
+        {
+            Ok(Some(node_count)) => {
                 tracing::info!(id = %sub.id, node_count, "subscription refreshed");
             }
+            Ok(None) => {}
             Err(e) => {
                 tracing::warn!(id = %sub.id, error = %e, "subscription refresh failed");
-                let _ =
-                    chaos_store::update_subscription_meta(&state.pool, &sub.id, "refresh_failed")
-                        .await;
             }
         }
-        // Mark as refreshed (or failed) and schedule next.
-        let _ = chaos_store::mark_subscription_refreshed(&state.pool, &sub.id).await;
     }
     Ok(())
-}
-
-/// Refresh one subscription. Delegates to the same store+guard logic as the
-/// manual refresh endpoint: unchanged links keep their node ids (so group and
-/// plan references survive), and a refresh that would delete nodes still
-/// referenced by the published plan, an orchestration document, or a source
-/// group fails closed instead of silently dropping configured members.
-async fn fetch_and_replace_subscription(
-    state: &AppState,
-    sub: &chaos_store::Subscription,
-) -> anyhow::Result<usize> {
-    let (_, nodes) = crate::routes::subscriptions::fetch_and_replace_nodes(
-        state,
-        &sub.id,
-        sub.tag.as_deref(),
-        &sub.url,
-        chaos_i18n::Locale::En,
-    )
-    .await?;
-    Ok(nodes.len())
 }
 
 #[cfg(test)]

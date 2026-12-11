@@ -1,6 +1,8 @@
 //! Backup and restore: create / list / download / restore system backups (admin only).
 
-use std::os::unix::fs::PermissionsExt;
+use std::fs;
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use axum::body::{Body, Bytes};
@@ -56,15 +58,6 @@ fn backup_dir() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("./data/backups"))
 }
 
-pub(crate) fn db_path() -> PathBuf {
-    std::env::var("CHAOS_DATABASE_URL")
-        .ok()
-        .and_then(|url| url.strip_prefix("sqlite:").map(String::from))
-        .map(|p| p.split('?').next().unwrap_or(&p).to_string())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("./data/chaos.db"))
-}
-
 fn dae_work_dir() -> PathBuf {
     std::env::var("CHAOS_DAE_WORK_DIR")
         .map(PathBuf::from)
@@ -110,9 +103,10 @@ fn reserve_backup_path(dir: &Path) -> std::io::Result<(PathBuf, String)> {
             format!("{stem}_{n}.tar.gz")
         };
         let path = dir.join(&name);
-        match std::fs::OpenOptions::new()
+        match fs::OpenOptions::new()
             .write(true)
             .create_new(true)
+            .mode(0o600)
             .open(&path)
         {
             Ok(_) => return Ok((path, name)),
@@ -141,52 +135,52 @@ fn is_sqlite_database(path: &Path) -> bool {
     file.read_exact(&mut header).is_ok() && &header == SQLITE_MAGIC
 }
 
-/// Sidecar files SQLite keeps next to the main database. A restore that swaps
-/// only `chaos.db` leaves the previous generation's journal/WAL behind, and the
-/// next open replays it into the restored file: a hot `-journal` rolls the
-/// restore back, and a stale `-wal` resurrects every row written after the
-/// backup was taken.
-fn remove_sqlite_sidecars(db: &Path) {
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let sidecar = Path::new(&format!("{}{suffix}", db.display())).to_path_buf();
-        if sidecar.is_file() {
-            if let Err(error) = std::fs::remove_file(&sidecar) {
-                tracing::warn!(path = %sidecar.display(), %error, "failed to remove sqlite sidecar");
-            }
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Fresh private scratch space, created with restrictive permissions from the
+/// outset. `keep` deliberately leaves recovery artifacts on disk.
+pub(super) struct PrivateDir {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl PrivateDir {
+    pub(super) fn new(parent: &Path, prefix: &str) -> io::Result<Self> {
+        let path = parent.join(format!("{prefix}{}", uuid::Uuid::new_v4().simple()));
+        fs::DirBuilder::new().mode(0o700).create(&path)?;
+        Ok(Self { path, keep: false })
+    }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(super) fn keep(&mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = fs::remove_dir_all(&self.path);
         }
     }
 }
 
-/// Move the SQLite sidecars of `from` next to `to`, so a rollback copy stays
-/// openable with everything that was still sitting in its WAL/journal.
-fn move_sqlite_sidecars(from: &Path, to: &Path) {
-    for suffix in ["-wal", "-shm", "-journal"] {
-        let src = Path::new(&format!("{}{suffix}", from.display())).to_path_buf();
-        if !src.is_file() {
-            continue;
-        }
-        let dst = Path::new(&format!("{}{suffix}", to.display())).to_path_buf();
-        if let Err(error) = std::fs::rename(&src, &dst) {
-            tracing::warn!(from = %src.display(), to = %dst.display(), %error, "failed to move sqlite sidecar");
-        }
-    }
-}
-
-/// Copy `src` over `dest` through a temporary file in the same directory, so a
-/// failure never leaves a half-written database/config behind, and a symlink at
-/// `dest` is replaced instead of written through.
-fn replace_file_atomically(src: &Path, dest: &Path, mode: u32) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let tmp = dest.with_extension(format!(
-        "{}.tmp",
-        dest.extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("restore")
-    ));
-    std::fs::copy(src, &tmp)?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))?;
-    std::fs::rename(&tmp, dest)?;
-    Ok(())
+fn copy_private(src: &Path, dest: &Path) -> io::Result<()> {
+    let mut src = fs::File::open(src)?;
+    let mut dest = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dest)?;
+    io::copy(&mut src, &mut dest)?;
+    dest.sync_all()
 }
 
 /// List available backups.
@@ -255,29 +249,30 @@ async fn create_backup(
         .await
         .map_err(|e| ApiError::internal_logged(locale, format!("create backup dir: {e}")))?;
 
-    let staging = tempfile_dir(&dir, locale)?;
-    if db_path().is_file() {
-        let snapshot = staging.join("chaos.db");
-        if let Err(error) = snapshot_database(&state.pool, &snapshot).await {
-            let _ = tokio::fs::remove_dir_all(&staging).await;
-            return Err(ApiError::internal_logged(locale, error));
-        }
+    let staging = PrivateDir::new(&dir, ".staging-")
+        .map_err(|error| ApiError::internal_logged(locale, format!("create staging: {error}")))?;
+    if chaos_store::database_file(&state.pool)
+        .await
+        .map_err(|error| ApiError::internal_logged(locale, error))?
+        .is_some()
+    {
+        snapshot_database(&state.pool, &staging.path().join("chaos.db"))
+            .await
+            .map_err(|error| ApiError::internal_logged(locale, error))?;
     }
 
     let config_path = dae_work_dir().join("config.dae");
     if config_path.is_file() {
-        if let Err(error) = tokio::fs::copy(&config_path, staging.join("config.dae")).await {
-            let _ = tokio::fs::remove_dir_all(&staging).await;
-            return Err(ApiError::internal_logged(
-                locale,
-                format!("copy config.dae for backup: {error}"),
-            ));
-        }
+        tokio::fs::copy(&config_path, staging.path().join("config.dae"))
+            .await
+            .map_err(|error| {
+                ApiError::internal_logged(locale, format!("copy config.dae for backup: {error}"))
+            })?;
     }
 
     // Gzipping the archive is a blocking call that can take seconds on a large
     // database, so keep it off the async worker threads.
-    tokio::task::spawn_blocking(move || archive_backup(&dir, &staging, locale))
+    tokio::task::spawn_blocking(move || archive_backup(&dir, staging.path(), locale))
         .await
         .map_err(|error| {
             ApiError::internal_logged(locale, format!("backup task failed: {error}"))
@@ -293,13 +288,15 @@ async fn create_backup(
 pub(crate) async fn snapshot_database(pool: &SqlitePool, dest: &Path) -> Result<(), String> {
     // `VACUUM INTO` refuses to overwrite an existing file; the staging directory
     // is freshly created, so `dest` never exists here.
-    let path = dest.to_string_lossy().to_string();
+    let path = dest.to_str().ok_or("snapshot path is not UTF-8")?;
     sqlx::query("VACUUM INTO ?")
         .bind(path)
         .execute(pool)
         .await
-        .map(|_| ())
-        .map_err(|error| format!("snapshot database: {error}"))
+        .map_err(|error| format!("snapshot database: {error}"))?;
+    fs::set_permissions(dest, fs::Permissions::from_mode(0o600))
+        .and_then(|()| fs::File::open(dest)?.sync_all())
+        .map_err(|error| format!("secure/sync database snapshot: {error}"))
 }
 
 fn archive_backup(
@@ -315,7 +312,6 @@ fn archive_backup(
         members.push("config.dae".into());
     }
     if members.is_empty() {
-        let _ = std::fs::remove_dir_all(staging);
         return Err(ApiError::bad_request("nothing_to_backup", locale));
     }
 
@@ -331,7 +327,6 @@ fn archive_backup(
     let status = match status {
         Ok(status) => status,
         Err(error) => {
-            let _ = std::fs::remove_dir_all(staging);
             let _ = std::fs::remove_file(&backup_path);
             return Err(ApiError::internal_logged(
                 locale,
@@ -340,21 +335,9 @@ fn archive_backup(
         }
     };
 
-    let _ = std::fs::remove_dir_all(staging);
-
     if !status.success() {
         let _ = std::fs::remove_file(&backup_path);
         return Err(ApiError::internal_logged(locale, "tar command failed"));
-    }
-
-    // The archive contains the user table (Argon2 hashes) and every node link
-    // (proxy passwords). The live database is 0600 but `tar` inherited the
-    // umask, so on a stock systemd unit (UMask=0022) every backup was 0644 and
-    // readable by any local account.
-    if let Err(error) =
-        std::fs::set_permissions(&backup_path, std::fs::Permissions::from_mode(0o600))
-    {
-        tracing::warn!(path = %backup_path.display(), %error, "failed to tighten backup archive mode");
     }
 
     let metadata = std::fs::metadata(&backup_path)
@@ -368,20 +351,6 @@ fn archive_backup(
             created_at: chrono::Utc::now().to_rfc3339(),
         },
     }))
-}
-
-fn tempfile_dir(parent: &Path, locale: chaos_i18n::Locale) -> Result<PathBuf, ApiError> {
-    let name = format!(
-        ".staging_{}",
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-    );
-    let path = parent.join(name);
-    std::fs::create_dir_all(&path)
-        .map_err(|e| ApiError::internal_logged(locale, format!("create staging: {e}")))?;
-    // The staging copy holds the same password hashes and node credentials as
-    // the database; keep it closed to other local accounts.
-    let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
-    Ok(path)
 }
 
 /// Download a backup archive by safe file name.
@@ -437,43 +406,91 @@ async fn restore_backup(
     RequestLocale(locale): RequestLocale,
     Json(body): Json<RestoreRequest>,
 ) -> Result<Json<RestoreResponse>, ApiError> {
-    // A concurrent `Apply` renders `config.dae` from the *current* database and
-    // then hot-reloads dae; a restore replacing that file mid-apply would leave
-    // the data plane running a config that is no longer on disk. Serialize with
-    // the same lock the apply/publish paths use.
-    let _runtime_guard = state.runtime_lock.lock().await;
-    // `tar -xzf` and the file replacements below are blocking, so run them off
-    // the async worker threads. The archive is staged, then its database is
-    // inspected asynchronously (sqlx), then installed: a database written by a
-    // newer release must be refused *before* it replaces the live file.
-    let staged = tokio::task::spawn_blocking(move || stage_backup_archive(body.name, locale))
-        .await
-        .map_err(|error| {
-            ApiError::internal_logged(locale, format!("restore task failed: {error}"))
-        })??;
-    if let Some(db) = staged.db.clone() {
-        if let Err(error) = inspect_staged_database(&db, locale).await {
-            let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&staged.dir)).await;
-            return Err(error);
-        }
+    // Once started, finish the operation even if the HTTP client disconnects.
+    tokio::spawn(restore_archive(
+        state,
+        body.name,
+        Path::new(super::update::STATUS_FILE),
+        locale,
+    ))
+    .await
+    .map_err(|error| ApiError::internal_logged(locale, format!("restore task failed: {error}")))?
+}
+
+async fn restore_archive(
+    state: AppState,
+    name: String,
+    status_path: &Path,
+    locale: chaos_i18n::Locale,
+) -> Result<Json<RestoreResponse>, ApiError> {
+    // Same lock order as update: operation first, then runtime (apply/publish).
+    let _operation = state
+        .update_lock
+        .try_lock()
+        .map_err(|_| ApiError::conflict("update_in_progress", locale))?;
+    super::update::require_idle_status(status_path, locale).await?;
+    let _runtime = state.runtime_lock.lock().await;
+    if state.database_replaced() {
+        return Err(ApiError::conflict("database_restart_required", locale));
     }
-    let response = tokio::task::spawn_blocking(move || install_staged_archive(staged, locale))
+
+    let archive = tokio::task::spawn_blocking(move || stage_backup_archive(name, locale))
         .await
         .map_err(|error| {
-            ApiError::internal_logged(locale, format!("restore task failed: {error}"))
+            ApiError::internal_logged(locale, format!("extract task failed: {error}"))
         })??;
-    // The pool still holds the pre-restore inode: every later read answers from
-    // the old database, so `apply` would render that stale graph into
-    // `config.dae` and undo the restore on the data plane. Flag it and refuse
-    // until the process restarts.
-    state.mark_database_replaced();
-    Ok(response)
+    if let Some(source) = &archive.db {
+        inspect_staged_database(source, locale).await?;
+    }
+    let db_dest = if archive.db.is_some() {
+        Some(
+            chaos_store::database_file(&state.pool)
+                .await
+                .map_err(|error| ApiError::internal_logged(locale, error))?
+                .ok_or_else(|| ApiError::bad_request("invalid_request", locale))?,
+        )
+    } else {
+        None
+    };
+    let prepared = tokio::task::spawn_blocking(move || prepare_restore(archive, db_dest))
+        .await
+        .map_err(|error| ApiError::internal_logged(locale, error))?
+        .map_err(|error| ApiError::internal_logged(locale, format!("stage restore: {error}")))?;
+
+    let restart_required = prepared.db.is_some();
+    if restart_required {
+        // Drain SQLite before renaming anything: a checked-out connection could
+        // otherwise checkpoint or reopen a sidecar at the live pathname. A
+        // restart is required even if a subsequent install error rolls back.
+        state.mark_database_replaced();
+        state.pool.close().await;
+    }
+    let restored = match tokio::task::spawn_blocking(move || prepared.install()).await {
+        Ok(Ok(restored)) => restored,
+        result => {
+            tracing::error!(?result, "restore installation failed");
+            return Err(if restart_required {
+                ApiError::conflict("database_restart_required", locale)
+            } else {
+                ApiError::internal(locale)
+            });
+        }
+    };
+    let next = if restart_required {
+        "Restart chaos-api (systemctl restart chaos) to reload the database pool, then Apply if needed."
+    } else {
+        "Apply if needed."
+    };
+    Ok(Json(RestoreResponse {
+        ok: true,
+        message: format!("Restored {}. {next}", restored.join(", ")),
+    }))
 }
 
 /// An extracted backup that has passed the structural checks, waiting for the
 /// database to be validated and installed.
 struct StagedArchive {
-    dir: PathBuf,
+    _dir: PrivateDir,
     db: Option<PathBuf>,
     cfg: Option<PathBuf>,
 }
@@ -493,196 +510,256 @@ fn stage_backup_archive(
         return Err(ApiError::not_found("not_found", locale));
     }
 
-    let extract_dir = tempfile_dir(&backup_dir(), locale)?;
+    let dir = PrivateDir::new(&backup_dir(), ".staging-")
+        .map_err(|error| ApiError::internal_logged(locale, format!("create staging: {error}")))?;
+    // The archive can set permissions on its extraction root via a `.`
+    // member. Keep the private outer directory out of tar's reach.
+    let payload = dir.path().join("payload");
+    fs::create_dir(&payload).map_err(|error| {
+        ApiError::internal_logged(locale, format!("create payload dir: {error}"))
+    })?;
     let status = std::process::Command::new("tar")
-        .arg("-xzf")
+        .args(["--no-same-owner", "--no-same-permissions", "-xf"])
         .arg(&archive)
         .arg("-C")
-        .arg(&extract_dir)
+        .arg(&payload)
         .status()
-        .map_err(|e| {
-            let _ = std::fs::remove_dir_all(&extract_dir);
-            ApiError::internal_logged(locale, format!("extract backup: {e}"))
-        })?;
+        .map_err(|error| ApiError::internal_logged(locale, format!("extract backup: {error}")))?;
     if !status.success() {
-        let _ = std::fs::remove_dir_all(&extract_dir);
         return Err(ApiError::internal_logged(locale, "tar extract failed"));
     }
 
-    // Validate the payload before touching anything live. The old code copied
-    // whatever `chaos.db` member the archive held straight over the live
-    // database: a symlinked member wrote /etc/passwd over it and the service
-    // refused to boot afterwards, and an archive from another product wiped the
-    // schema outright.
-    let mut staged_db: Option<std::path::PathBuf> = None;
-    let db_member = extract_dir.join("chaos.db");
-    if db_member.exists() {
-        if !is_plain_file(&db_member) {
-            let _ = std::fs::remove_dir_all(&extract_dir);
-            return Err(ApiError::bad_request("invalid_backup_archive", locale));
+    let member = |name, validate: fn(&Path) -> bool| {
+        let path = payload.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(_) if is_plain_file(&path) && validate(&path) => Ok(Some(path)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            _ => Err(ApiError::bad_request("invalid_backup_archive", locale)),
         }
-        if !is_sqlite_database(&db_member) {
-            let _ = std::fs::remove_dir_all(&extract_dir);
-            return Err(ApiError::bad_request("invalid_backup_archive", locale));
-        }
-        staged_db = Some(db_member);
-    }
-
-    let mut staged_cfg: Option<std::path::PathBuf> = None;
-    let cfg_member = extract_dir.join("config.dae");
-    if cfg_member.exists() {
-        if !is_plain_file(&cfg_member) {
-            let _ = std::fs::remove_dir_all(&extract_dir);
-            return Err(ApiError::bad_request("invalid_backup_archive", locale));
-        }
-        if !is_sane_dae_config(&cfg_member) {
-            let _ = std::fs::remove_dir_all(&extract_dir);
-            return Err(ApiError::bad_request("invalid_backup_archive", locale));
-        }
-        staged_cfg = Some(cfg_member);
-    }
-
-    if staged_db.is_none() && staged_cfg.is_none() {
-        let _ = std::fs::remove_dir_all(&extract_dir);
+    };
+    let db = member("chaos.db", is_sqlite_database)?;
+    let cfg = member("config.dae", is_sane_dae_config)?;
+    if db.is_none() && cfg.is_none() {
         return Err(ApiError::bad_request("invalid_backup_archive", locale));
     }
-
-    Ok(StagedArchive {
-        dir: extract_dir,
-        db: staged_db,
-        cfg: staged_cfg,
-    })
+    Ok(StagedArchive { _dir: dir, db, cfg })
 }
 
-/// Highest migration version this binary understands.
-fn supported_schema_version() -> i64 {
-    chaos_store::schema_version()
-}
-
-/// Refuse a staged database this build cannot serve.
-///
-/// sqlx aborts `migrate()` with `VersionMissing` when the file has applied a
-/// migration the binary does not ship, so restoring a backup taken on a newer
-/// release and then restarting leaves chaos crash-looping with no API to undo
-/// it. Checking here turns that into a 409 the operator can read.
-///
-/// A SQLite file with a `_sqlx_migrations` table but without chaos's core tables
-/// is likewise rejected: `migrate()` would treat it as an empty database and
-/// re-run migration 001 against unrelated tables.
+/// Exercise the same migration runner as startup, on a disposable copy of
+/// just the database member. Archive sidecars must not affect validation of
+/// the file we install, and a successful trial must not modify that file.
 async fn inspect_staged_database(path: &Path, locale: chaos_i18n::Locale) -> Result<(), ApiError> {
-    let options = SqliteConnectOptions::new().filename(path).read_only(true);
-    let mut conn = SqliteConnection::connect_with(&options)
+    let source = path.to_path_buf();
+    let (trial, copy) = tokio::task::spawn_blocking(move || {
+        let dir = PrivateDir::new(
+            source.parent().expect("staged file has a parent"),
+            ".check-",
+        )?;
+        let copy = dir.path().join("chaos.db");
+        copy_private(&source, &copy)?;
+        Ok::<_, io::Error>((dir, copy))
+    })
+    .await
+    .map_err(|error| ApiError::internal_logged(locale, error))?
+    .map_err(|error| {
+        ApiError::internal_logged(locale, format!("copy database for preflight: {error}"))
+    })?;
+
+    let invalid = |error: &dyn std::fmt::Display| {
+        tracing::warn!(%error, "restore database preflight failed");
+        ApiError::bad_request("invalid_backup_archive", locale)
+    };
+    let pool = SqlitePool::connect_with(
+        SqliteConnectOptions::new()
+            .filename(copy)
+            .foreign_keys(true)
+            .pragma("trusted_schema", "OFF"),
+    )
+    .await
+    .map_err(|error| invalid(&error))?;
+    let result = async {
+        let tables: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'table'",
+        )
+        .fetch_all(&pool)
         .await
-        .map_err(|error| {
-            ApiError::internal_logged(locale, format!("open staged database: {error}"))
-        })?;
-
-    let tables: Vec<(String,)> =
-        sqlx::query_as("SELECT name FROM sqlite_master WHERE type = 'table'")
-            .fetch_all(&mut conn)
-            .await
-            .map_err(|error| {
-                ApiError::internal_logged(locale, format!("read staged schema: {error}"))
-            })?;
-    let tables: Vec<String> = tables.into_iter().map(|row| row.0).collect();
-
-    if !tables.iter().any(|table| table == "_sqlx_migrations") {
-        return Err(ApiError::bad_request("invalid_backup_archive", locale));
+        .map_err(|error| invalid(&error))?;
+        if !["_sqlx_migrations"]
+            .iter()
+            .chain(chaos_store::CORE_TABLES)
+            .all(|name| tables.iter().any(|table| table == name))
+        {
+            return Err(invalid(&"missing chaos schema tables"));
+        }
+        if let Err(error) = chaos_store::migrate(&pool).await {
+            let migration = error.downcast_ref::<sqlx::migrate::MigrateError>();
+            if matches!(migration, Some(sqlx::migrate::MigrateError::VersionMissing(v)) if *v > chaos_store::schema_version()) {
+                return Err(ApiError::conflict("backup_schema_newer", locale));
+            }
+            return Err(invalid(&error));
+        }
+        Ok(())
     }
-    let missing: Vec<&str> = chaos_store::CORE_TABLES
-        .iter()
-        .copied()
-        .filter(|table| !tables.iter().any(|found| found == table))
-        .collect();
-    if !missing.is_empty() {
-        tracing::warn!(tables = ?missing, "staged database is not a chaos database");
-        return Err(ApiError::bad_request("invalid_backup_archive", locale));
-    }
-
-    let (applied,): (Option<i64>,) = sqlx::query_as("SELECT MAX(version) FROM _sqlx_migrations")
-        .fetch_one(&mut conn)
-        .await
-        .map_err(|error| {
-            ApiError::internal_logged(locale, format!("read staged migrations: {error}"))
-        })?;
-    let applied = applied.unwrap_or(0);
-    let supported = supported_schema_version();
-    if applied > supported {
-        tracing::warn!(
-            backup_schema = applied,
-            supported,
-            "refusing to restore a backup written by a newer chaos release"
-        );
-        return Err(ApiError::coded(
-            axum::http::StatusCode::CONFLICT,
-            "backup_schema_newer",
-            locale,
-        ));
-    }
-    Ok(())
+    .await;
+    pool.close().await;
+    drop(trial);
+    result
 }
 
-/// Replace the live database / dae config with the staged (and already
-/// validated) copies.
-fn install_staged_archive(
-    staged: StagedArchive,
-    locale: chaos_i18n::Locale,
-) -> Result<Json<RestoreResponse>, ApiError> {
-    let StagedArchive {
-        dir: extract_dir,
-        db: staged_db,
-        cfg: staged_cfg,
-    } = staged;
-    let mut restored = Vec::new();
+const SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 
-    if let Some(staged) = staged_db {
-        let dest = db_path();
-        if let Some(parent) = dest.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| ApiError::internal_logged(locale, format!("mkdir db parent: {e}")))?;
+struct RestoreFile {
+    dir: PrivateDir,
+    dest: PathBuf,
+    saved: Vec<&'static str>,
+    installed: bool,
+}
+
+fn existing_file(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() || meta.file_type().is_symlink() => Ok(true),
+        Ok(_) => Err(io::Error::other(format!(
+            "not a replaceable file: {}",
+            path.display()
+        ))),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+impl RestoreFile {
+    fn stage(source: &Path, dest: PathBuf, sidecars: &[&str]) -> io::Result<Self> {
+        let parent = dest.parent().expect("restore target has a parent");
+        let _ = existing_file(&dest)?;
+        for suffix in sidecars {
+            let _ = existing_file(&with_suffix(&dest, suffix))?;
         }
-
-        // Keep one generation of the pre-restore database. `rename` of the live
-        // file is atomic and leaves the pool's open descriptor untouched, so the
-        // rollback copy is a true snapshot of what was serving before.
-        if dest.is_file() {
-            let rollback = dest.with_extension("db.pre-restore");
-            let _ = std::fs::remove_file(&rollback);
-            std::fs::rename(&dest, &rollback).map_err(|e| {
-                ApiError::internal_logged(locale, format!("stage pre-restore db: {e}"))
-            })?;
-            move_sqlite_sidecars(&dest, &rollback);
-        }
-
-        // The pool keeps writing to the old inode; the restored file starts a
-        // new generation, so every stale sidecar has to go before it is opened.
-        remove_sqlite_sidecars(&dest);
-
-        replace_file_atomically(&staged, &dest, 0o600)
-            .map_err(|e| ApiError::internal_logged(locale, format!("replace db: {e}")))?;
-        remove_sqlite_sidecars(&dest);
-        restored.push("chaos.db");
+        let dir = PrivateDir::new(parent, ".pre-restore-")?;
+        fs::create_dir(dir.path().join("previous"))?;
+        copy_private(source, &dir.path().join("new"))?;
+        Ok(Self {
+            dir,
+            dest,
+            saved: Vec::new(),
+            installed: false,
+        })
     }
 
-    if let Some(staged) = staged_cfg {
-        let work = dae_work_dir();
-        std::fs::create_dir_all(&work)
-            .map_err(|e| ApiError::internal_logged(locale, format!("mkdir dae work: {e}")))?;
-        let dest = work.join("config.dae");
-        replace_file_atomically(&staged, &dest, 0o600)
-            .map_err(|e| ApiError::internal_logged(locale, format!("restore config.dae: {e}")))?;
-        restored.push("config.dae");
+    fn previous(&self, suffix: &str) -> PathBuf {
+        with_suffix(
+            &self
+                .dir
+                .path()
+                .join("previous")
+                .join(self.dest.file_name().expect("restore target filename")),
+            suffix,
+        )
     }
 
-    let _ = std::fs::remove_dir_all(&extract_dir);
+    fn install(&mut self, sidecars: &[&'static str]) -> io::Result<()> {
+        // Move sidecars first; never leave any from the old generation at the
+        // pathname where SQLite will open the new database.
+        for suffix in sidecars.iter().copied().chain([""]) {
+            let path = with_suffix(&self.dest, suffix);
+            if existing_file(&path)? {
+                fs::rename(&path, self.previous(suffix))?;
+                self.saved.push(suffix);
+            }
+        }
+        fs::rename(self.dir.path().join("new"), &self.dest)?;
+        self.installed = true;
+        Ok(())
+    }
 
-    Ok(Json(RestoreResponse {
-        ok: true,
-        message: format!(
-            "Restored {}. Restart chaos-api (systemctl restart chaos) to reload the database pool, then Apply if needed.",
-            restored.join(", ")
-        ),
-    }))
+    fn rollback(&mut self) -> io::Result<()> {
+        // Restore the main file before its sidecars. If that fails don't put
+        // the old WAL next to a new database. Retain the recovery directory.
+        if self.installed && !self.saved.contains(&"") {
+            fs::remove_file(&self.dest)?;
+        }
+        for suffix in self.saved.iter().rev() {
+            fs::rename(self.previous(suffix), with_suffix(&self.dest, suffix))?;
+        }
+        Ok(())
+    }
+}
+
+struct PreparedRestore {
+    db: Option<RestoreFile>,
+    cfg: Option<RestoreFile>,
+}
+
+fn prepare_restore(
+    archive: StagedArchive,
+    db_dest: Option<PathBuf>,
+) -> io::Result<PreparedRestore> {
+    let db = match archive.db.as_deref() {
+        Some(source) => {
+            let dest =
+                db_dest.ok_or_else(|| io::Error::other("missing restore database target"))?;
+            Some(RestoreFile::stage(source, dest, &SIDECARS)?)
+        }
+        None => None,
+    };
+    let cfg = archive
+        .cfg
+        .as_deref()
+        .map(|source| {
+            let work = dae_work_dir();
+            fs::create_dir_all(&work)?;
+            let dest = fs::canonicalize(work)?.join("config.dae");
+            if let Some(db) = &db {
+                if SIDECARS
+                    .iter()
+                    .copied()
+                    .chain([""])
+                    .any(|suffix| with_suffix(&db.dest, suffix) == dest)
+                {
+                    return Err(io::Error::other("restore targets overlap"));
+                }
+            }
+            RestoreFile::stage(source, dest, &[])
+        })
+        .transpose()?;
+    Ok(PreparedRestore { db, cfg })
+}
+
+impl PreparedRestore {
+    fn install(mut self) -> io::Result<Vec<&'static str>> {
+        let mut restored = Vec::new();
+        let result = (|| {
+            if let Some(db) = &mut self.db {
+                db.install(&SIDECARS)?;
+                restored.push("chaos.db");
+            }
+            if let Some(cfg) = &mut self.cfg {
+                cfg.install(&[])?;
+                restored.push("config.dae");
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let mut failures = Vec::new();
+            for file in [&mut self.cfg, &mut self.db].into_iter().flatten() {
+                if let Err(rollback) = file.rollback() {
+                    file.dir.keep();
+                    failures.push(format!("{} ({rollback})", file.dir.path().display()));
+                }
+            }
+            if failures.is_empty() {
+                return Err(error);
+            }
+            return Err(io::Error::other(format!(
+                "{error}; rollback failed; recovery files retained in {}",
+                failures.join(", ")
+            )));
+        }
+        if let Some(db) = &mut self.db {
+            db.dir.keep();
+            tracing::info!(path = %db.dir.path().display(), "retained pre-restore database and sidecars");
+        }
+        Ok(restored)
+    }
 }
 
 /// Minimal sanity check on an imported `config.dae`: it has to look like dae's
@@ -714,8 +791,8 @@ pub fn backup_router() -> Router<AppState> {
 mod tests {
     use super::*;
 
-    /// The backup handlers read `CHAOS_BACKUP_DIR` / `CHAOS_DATABASE_URL` /
-    /// `CHAOS_DAE_WORK_DIR` from the process environment, so every test that
+    /// The backup handlers read `CHAOS_BACKUP_DIR` and `CHAOS_DAE_WORK_DIR`
+    /// from the process environment, so every test that
     /// touches them has to share one lock.
     static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     use chaos_store::migrate;
@@ -811,7 +888,6 @@ mod tests {
         let app = backup_router().with_state(state);
 
         std::env::set_var("CHAOS_BACKUP_DIR", &backups);
-        std::env::set_var("CHAOS_DATABASE_URL", format!("sqlite:{}", db.display()));
         std::env::set_var("CHAOS_DAE_WORK_DIR", dir.join("dae"));
 
         let response = app
@@ -827,7 +903,6 @@ mod tests {
             .unwrap();
 
         std::env::remove_var("CHAOS_BACKUP_DIR");
-        std::env::remove_var("CHAOS_DATABASE_URL");
         std::env::remove_var("CHAOS_DAE_WORK_DIR");
 
         let status = response.status();
@@ -890,7 +965,6 @@ mod tests {
         let app = backup_router().with_state(state.clone());
 
         std::env::set_var("CHAOS_BACKUP_DIR", &backups);
-        std::env::set_var("CHAOS_DATABASE_URL", format!("sqlite:{}", db.display()));
         std::env::set_var("CHAOS_DAE_WORK_DIR", dir.join("dae"));
 
         state.mark_database_replaced();
@@ -907,7 +981,6 @@ mod tests {
             .unwrap();
 
         std::env::remove_var("CHAOS_BACKUP_DIR");
-        std::env::remove_var("CHAOS_DATABASE_URL");
         std::env::remove_var("CHAOS_DAE_WORK_DIR");
 
         assert_eq!(response.status(), StatusCode::CONFLICT);
@@ -973,7 +1046,6 @@ mod tests {
         let app = backup_router().with_state(state);
 
         std::env::set_var("CHAOS_BACKUP_DIR", &backups);
-        std::env::set_var("CHAOS_DATABASE_URL", format!("sqlite:{}", db.display()));
         std::env::set_var("CHAOS_DAE_WORK_DIR", dir.join("dae"));
 
         let response = app
@@ -989,7 +1061,6 @@ mod tests {
             .unwrap();
 
         std::env::remove_var("CHAOS_BACKUP_DIR");
-        std::env::remove_var("CHAOS_DATABASE_URL");
         std::env::remove_var("CHAOS_DAE_WORK_DIR");
 
         assert_eq!(response.status(), StatusCode::OK);
@@ -1023,18 +1094,131 @@ mod tests {
             pool.close().await;
         });
 
-        for suffix in ["-wal", "-shm", "-journal"] {
-            std::fs::write(dir.join(format!("chaos.db{suffix}")), b"stale").unwrap();
+        let source = dir.join("incoming.db");
+        fs::write(&source, b"replacement").unwrap();
+        let before = fs::read(&db).unwrap();
+        for suffix in SIDECARS {
+            fs::write(with_suffix(&db, suffix), suffix).unwrap();
         }
-        remove_sqlite_sidecars(&db);
+        let mut target = RestoreFile::stage(&source, db.clone(), &SIDECARS).unwrap();
+        target.install(&SIDECARS).unwrap();
 
-        for suffix in ["-wal", "-shm", "-journal"] {
+        assert_eq!(fs::read(&db).unwrap(), b"replacement");
+        assert_eq!(fs::read(target.previous("")).unwrap(), before);
+        for suffix in SIDECARS {
             assert!(
-                !dir.join(format!("chaos.db{suffix}")).exists(),
+                !with_suffix(&db, suffix).exists(),
                 "sidecar {suffix} survived"
+            );
+            assert_eq!(
+                fs::read(target.previous(suffix)).unwrap(),
+                suffix.as_bytes()
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restore_rolls_back_both_targets_when_second_install_fails() {
+        let dir = PrivateDir::new(&std::env::temp_dir(), "chaos-restore-rollback-").unwrap();
+        let db = dir.path().join("live.db");
+        let cfg = dir.path().join("config.dae");
+        let payload = dir.path().join("incoming");
+        fs::write(&db, b"old database").unwrap();
+        fs::write(&cfg, b"old config").unwrap();
+        fs::write(&payload, b"new payload").unwrap();
+        for suffix in SIDECARS {
+            fs::write(with_suffix(&db, suffix), suffix).unwrap();
+        }
+        let db_file = RestoreFile::stage(&payload, db.clone(), &SIDECARS).unwrap();
+        let cfg_file = RestoreFile::stage(&payload, cfg.clone(), &[]).unwrap();
+        // Fail the second rename after both old targets have been saved.
+        fs::remove_file(cfg_file.dir.path().join("new")).unwrap();
+        assert!(PreparedRestore {
+            db: Some(db_file),
+            cfg: Some(cfg_file)
+        }
+        .install()
+        .is_err());
+        assert_eq!(fs::read(&db).unwrap(), b"old database");
+        assert_eq!(fs::read(&cfg).unwrap(), b"old config");
+        for suffix in SIDECARS {
+            assert_eq!(
+                fs::read(with_suffix(&db, suffix)).unwrap(),
+                suffix.as_bytes()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_honors_shared_lock_and_persisted_update_status() {
+        use super::super::update::{write_status, UpdateStatus};
+
+        let dir = PrivateDir::new(&std::env::temp_dir(), "chaos-restore-lock-").unwrap();
+        let status = dir.path().join("status.json");
+        let pool = chaos_store::connect("sqlite::memory:").await.unwrap();
+        let state = AppState::new(pool, "test-secret".into());
+        let guard = state.update_lock.clone().lock_owned().await;
+        let restore = || {
+            restore_archive(
+                state.clone(),
+                "invalid name".into(),
+                &status,
+                chaos_i18n::Locale::En,
+            )
+        };
+        assert_eq!(restore().await.unwrap_err().code, "update_in_progress");
+        write_status(
+            &status,
+            &UpdateStatus {
+                phase: "restarting".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        drop(guard);
+        assert_eq!(restore().await.unwrap_err().code, "update_in_progress");
+        write_status(
+            &status,
+            &UpdateStatus {
+                phase: "rolled_back".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(restore().await.unwrap_err().code, "invalid_request");
+    }
+
+    #[tokio::test]
+    async fn preflight_rejects_dirty_unknown_and_mismatched_migrations() {
+        let dir = PrivateDir::new(&std::env::temp_dir(), "chaos-restore-migrations-").unwrap();
+        for (i, mutation) in [
+            "UPDATE _sqlx_migrations SET success = 0 WHERE version = 1",
+            "UPDATE _sqlx_migrations SET version = 0 WHERE version = 1",
+            "UPDATE _sqlx_migrations SET checksum = x'00' WHERE version = 1",
+            // History omissions can pass version/checksum checks but fail to
+            // apply the missing migration against the existing table.
+            "DELETE FROM _sqlx_migrations WHERE version = 1",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let db = dir.path().join(format!("case-{i}.db"));
+            let pool = open_file(&db).await;
+            migrate(&pool).await.unwrap();
+            sqlx::query(mutation).execute(&pool).await.unwrap();
+            pool.close().await;
+            let before = fs::read(&db).unwrap();
+            let error = inspect_staged_database(&db, chaos_i18n::Locale::En)
+                .await
+                .expect_err(mutation);
+            assert_eq!(error.code, "invalid_backup_archive", "{mutation}");
+            assert_eq!(
+                fs::read(&db).unwrap(),
+                before,
+                "preflight modified {mutation}"
+            );
+        }
     }
 
     #[test]
@@ -1062,7 +1246,7 @@ mod tests {
     /// The restore path must leave the previous database reachable for rollback
     /// and must not write through a symlink planted at the destination.
     #[test]
-    fn replace_file_atomically_replaces_symlinks_and_sets_mode() {
+    fn restore_replaces_symlinks_and_sets_mode() {
         let dir = std::env::temp_dir().join(format!("chaos-backup-replace-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1074,7 +1258,8 @@ mod tests {
         let dest = dir.join("dest");
         std::os::unix::fs::symlink(&victim, &dest).unwrap();
 
-        replace_file_atomically(&src, &dest, 0o600).unwrap();
+        let mut target = RestoreFile::stage(&src, dest.clone(), &[]).unwrap();
+        target.install(&[]).unwrap();
 
         assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
         assert_eq!(std::fs::read(&dest).unwrap(), b"new");
@@ -1135,7 +1320,6 @@ mod tests {
             .expect("tar");
 
         std::env::set_var("CHAOS_BACKUP_DIR", &backups);
-        std::env::set_var("CHAOS_DATABASE_URL", format!("sqlite:{}", db.display()));
         std::env::set_var("CHAOS_DAE_WORK_DIR", dir.join("dae"));
 
         let app = backup_router().with_state(AppState::new(
@@ -1156,7 +1340,6 @@ mod tests {
             .unwrap();
 
         std::env::remove_var("CHAOS_BACKUP_DIR");
-        std::env::remove_var("CHAOS_DATABASE_URL");
         std::env::remove_var("CHAOS_DAE_WORK_DIR");
 
         let status = response.status();
@@ -1175,8 +1358,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A restore renames the live database away; SQLite then refuses writes with
-    /// sqlx aborts `migrate()` with `VersionMissing` when the database carries a
+    /// SQLx aborts `migrate()` with `VersionMissing` when the database carries a
     /// migration this binary does not ship. Restoring such an archive used to
     /// succeed, then the required restart left chaos crash-looping with no API
     /// to undo it. It has to be refused while the live database is still intact.
@@ -1241,7 +1423,6 @@ mod tests {
         let before = std::fs::read(&db).unwrap();
 
         std::env::set_var("CHAOS_BACKUP_DIR", &backups);
-        std::env::set_var("CHAOS_DATABASE_URL", format!("sqlite:{}", db.display()));
         std::env::set_var("CHAOS_DAE_WORK_DIR", dir.join("dae"));
 
         let app = backup_router().with_state(AppState::new(
@@ -1262,7 +1443,6 @@ mod tests {
             .unwrap();
 
         std::env::remove_var("CHAOS_BACKUP_DIR");
-        std::env::remove_var("CHAOS_DATABASE_URL");
         std::env::remove_var("CHAOS_DAE_WORK_DIR");
 
         let status = response.status();
@@ -1342,13 +1522,14 @@ mod tests {
             .expect("tar");
 
         std::env::set_var("CHAOS_BACKUP_DIR", &backups);
-        std::env::set_var("CHAOS_DATABASE_URL", format!("sqlite:{}", db.display()));
         std::env::set_var("CHAOS_DAE_WORK_DIR", dir.join("dae"));
 
-        // The schema check runs before anything is installed.
+        // The trial can apply migration 009, but must not change the input.
+        let archived = fs::read(&older).unwrap();
         inspect_staged_database(&older, chaos_i18n::Locale::En)
             .await
             .expect("an older chaos database must be restorable");
+        assert_eq!(fs::read(&older).unwrap(), archived);
 
         let app = backup_router().with_state(AppState::new(
             pool.clone(),
@@ -1368,7 +1549,6 @@ mod tests {
             .unwrap();
 
         std::env::remove_var("CHAOS_BACKUP_DIR");
-        std::env::remove_var("CHAOS_DATABASE_URL");
         std::env::remove_var("CHAOS_DAE_WORK_DIR");
 
         let status = response.status();
@@ -1376,6 +1556,10 @@ mod tests {
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
         assert_eq!(status, StatusCode::OK, "body: {body}");
 
+        assert!(
+            pool.is_closed(),
+            "the old pool must not reopen SQLite sidecars"
+        );
         // And the restored file upgrades cleanly on the next boot.
         let restored = open_file(&db).await;
         migrate(&restored).await.unwrap();

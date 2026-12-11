@@ -126,16 +126,27 @@ pub async fn replace_subscription_nodes(
     status: &str,
     nodes: &[NewSubscriptionNode],
 ) -> Result<Vec<Node>, sqlx::Error> {
-    let mut tx: Transaction<'_, Sqlite> = pool.begin().await?;
+    reconcile_subscription_nodes(pool, subscription_id, status, nodes, false).await
+}
 
-    let existing: Vec<(String, String, Option<String>)> =
-        sqlx::query_as("SELECT id, created_at, country_code FROM nodes WHERE subscription_id = ?1")
-            .bind(subscription_id)
-            .fetch_all(&mut *tx)
-            .await?;
-    let mut existing_by_id: std::collections::HashMap<String, (String, Option<String>)> = existing
+pub async fn reconcile_subscription_nodes(
+    pool: &SqlitePool,
+    subscription_id: &str,
+    status: &str,
+    nodes: &[NewSubscriptionNode],
+    needs_republish: bool,
+) -> Result<Vec<Node>, sqlx::Error> {
+    let mut tx: Transaction<'_, Sqlite> = pool.begin_with("BEGIN IMMEDIATE").await?;
+
+    let existing: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT id, created_at, address, country_code FROM nodes WHERE subscription_id = ?1",
+    )
+    .bind(subscription_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut existing_by_id: std::collections::HashMap<_, _> = existing
         .into_iter()
-        .map(|(id, created_at, country_code)| (id, (created_at, country_code)))
+        .map(|(id, created_at, address, country_code)| (id, (created_at, address, country_code)))
         .collect();
 
     let now = now_rfc3339();
@@ -160,9 +171,14 @@ pub async fn replace_subscription_nodes(
     let mut created = Vec::with_capacity(nodes.len());
     for n in nodes {
         let id = n.id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
-        let (created_at, country_code) = existing_by_id
+        let (created_at, previous_address, country_code) = existing_by_id
             .remove(&id)
-            .unwrap_or_else(|| (now.clone(), None));
+            .unwrap_or_else(|| (now.clone(), None, None));
+        let country_code = if previous_address == n.address {
+            country_code
+        } else {
+            None
+        };
 
         sqlx::query(
             r#"
@@ -174,7 +190,7 @@ pub async fn replace_subscription_nodes(
               link = excluded.link,
               protocol = excluded.protocol,
               address = excluded.address,
-              subscription_id = excluded.subscription_id
+              country_code = excluded.country_code
             "#,
         )
         .bind(&id)
@@ -215,7 +231,7 @@ pub async fn replace_subscription_nodes(
     }
 
     let updated_at = now_rfc3339();
-    sqlx::query(
+    let result = sqlx::query(
         r#"
         UPDATE subscriptions
         SET status = ?1, updated_at = ?2
@@ -227,6 +243,18 @@ pub async fn replace_subscription_nodes(
     .bind(subscription_id)
     .execute(&mut *tx)
     .await?;
+    if result.rows_affected() == 0 {
+        return Err(sqlx::Error::RowNotFound);
+    }
+    if needs_republish {
+        sqlx::query(
+            "INSERT INTO config_meta (key, value) VALUES (?, 'true')
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(crate::META_ORCHESTRATION_NEEDS_REPUBLISH)
+        .execute(&mut *tx)
+        .await?;
+    }
 
     tx.commit().await?;
     Ok(created)
@@ -320,15 +348,19 @@ pub fn next_refresh_at(
 
 /// Mark a subscription as refreshed and schedule the next refresh.
 pub async fn mark_subscription_refreshed(pool: &SqlitePool, id: &str) -> Result<(), sqlx::Error> {
-    let now = now_rfc3339();
-    let sub = get_subscription(pool, id).await?;
-    let next_refresh_at = sub.as_ref().and_then(|s| {
-        next_refresh_at(
-            s.next_refresh_at.as_deref(),
-            s.refresh_interval_hours,
-            chrono::Utc::now(),
-        )
-    });
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let schedule: Option<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT refresh_interval_hours, next_refresh_at FROM subscriptions WHERE id = ?",
+    )
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((interval, previous)) = schedule else {
+        return Ok(());
+    };
+    let now = chrono::Utc::now();
+    let next_refresh_at = next_refresh_at(previous.as_deref(), interval, now);
+    let now = now.to_rfc3339();
 
     sqlx::query(
         r#"
@@ -340,10 +372,9 @@ pub async fn mark_subscription_refreshed(pool: &SqlitePool, id: &str) -> Result<
     .bind(&now)
     .bind(&next_refresh_at)
     .bind(id)
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
-
-    Ok(())
+    tx.commit().await
 }
 
 /// List subscriptions that are due for auto-refresh.
@@ -572,6 +603,45 @@ mod refresh_preserves_membership_tests {
             "latency result was cascaded away"
         );
         assert_eq!(list_all_group_members(&pool).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_republish_marker_does_not_commit_node_changes() {
+        let pool = connect("sqlite::memory:").await.unwrap();
+        migrate(&pool).await.unwrap();
+        let sub = insert_subscription(&pool, None, "https://example.invalid/sub", "ok")
+            .await
+            .unwrap();
+        let original = node("trojan://old@1.2.3.4:443");
+        replace_subscription_nodes(&pool, &sub.id, "ok", std::slice::from_ref(&original))
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER reject_marker BEFORE INSERT ON config_meta
+             BEGIN SELECT RAISE(ABORT, 'config metadata write failed'); END",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let attempted = reconcile_subscription_nodes(
+            &pool,
+            &sub.id,
+            "new-status",
+            &[node("trojan://new@1.2.3.4:443")],
+            true,
+        )
+        .await;
+        assert!(attempted.is_err());
+        assert_eq!(list_nodes(&pool).await.unwrap()[0].link, original.link);
+        assert_eq!(
+            get_subscription(&pool, &sub.id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "ok"
+        );
     }
 
     /// A node that really disappears upstream still cascades out of its groups:

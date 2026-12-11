@@ -113,32 +113,32 @@ impl IntoResponse for ApiError {
     }
 }
 
+fn database_restart_required(err: &sqlx::Error) -> bool {
+    // Restore permanently drains the live pool before moving the database.
+    match err {
+        sqlx::Error::PoolClosed => true,
+        sqlx::Error::Database(db) => db.code().as_deref() == Some("1032"),
+        _ => false,
+    }
+}
+
 impl From<sqlx::Error> for ApiError {
     fn from(err: sqlx::Error) -> Self {
-        tracing::error!(?err, "database error");
-        // SQLite reports SQLITE_READONLY_DBMOVED (extended code 1032) when the
-        // database file was replaced or moved under an open connection — which
-        // is exactly what `POST /backups/restore` does to a running service.
-        // Every write then fails with a bare "Internal server error" that says
-        // nothing about the required restart. Report it as a conflict instead.
-        if let sqlx::Error::Database(db_err) = &err {
-            if db_err.code().as_deref() == Some("1032") {
-                return ApiError::conflict("database_restart_required", Locale::En);
-            }
+        if database_restart_required(&err) {
+            return ApiError::conflict("database_restart_required", Locale::En);
         }
-        // Default English when locale is unavailable (From impl has no request context).
+        tracing::error!(?err, "database error");
         ApiError::internal(Locale::En)
     }
 }
 
 impl From<anyhow::Error> for ApiError {
     fn from(err: anyhow::Error) -> Self {
-        // `chaos-store` wraps sqlx errors in `anyhow`, so the SQLITE_READONLY_DBMOVED
-        // mapping above only reaches HTTP when the chain is unwrapped here.
-        if let Some(sqlx::Error::Database(db)) = err.downcast_ref::<sqlx::Error>() {
-            if db.code().as_deref() == Some("1032") {
-                return ApiError::conflict("database_restart_required", Locale::En);
-            }
+        if err
+            .downcast_ref::<sqlx::Error>()
+            .is_some_and(database_restart_required)
+        {
+            return ApiError::conflict("database_restart_required", Locale::En);
         }
         tracing::error!(error = %err, "internal error");
         ApiError::internal(Locale::En)
@@ -152,3 +152,19 @@ impl std::fmt::Display for ApiError {
 }
 
 impl std::error::Error for ApiError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closed_database_pool_reports_that_restart_is_required() {
+        for error in [
+            ApiError::from(sqlx::Error::PoolClosed),
+            ApiError::from(anyhow::Error::new(sqlx::Error::PoolClosed).context("read user")),
+        ] {
+            assert_eq!(error.status, StatusCode::CONFLICT);
+            assert_eq!(error.code, "database_restart_required");
+        }
+    }
+}

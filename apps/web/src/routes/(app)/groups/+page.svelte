@@ -280,6 +280,7 @@ async function closeForm() {
 	}
 
 	async function saveDraft() {
+		if (loadError || !loaded || busy) return;
 		if (formOpen && !applyFormToDocument()) return;
 		busy = true;
 		try {
@@ -369,7 +370,7 @@ async function closeForm() {
 		{/snippet}
 	</PageHeader>
 
-	{#if formOpen}
+	{#if formOpen && loaded && !loadError}
 		<Section
 			title={editId ? t('groups.editTitle') : t('groups.createTitle')}
 			description={t('groups.formDescription')}
@@ -377,7 +378,7 @@ async function closeForm() {
 			<form
 				onsubmit={(event) => {
 					event.preventDefault();
-					if (!applyFormToDocument()) return;
+					if (busy || loadError || !loaded || !applyFormToDocument()) return;
 					formOpen = false;
 					formSnapshot = formStateSnapshot();
 					toast.success({ title: t('groups.localApplied') });

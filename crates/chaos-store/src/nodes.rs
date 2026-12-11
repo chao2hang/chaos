@@ -193,14 +193,16 @@ pub async fn update_node(
 pub async fn update_node_country_code(
     pool: &SqlitePool,
     id: &str,
+    address: &str,
     country_code: &str,
-) -> Result<(), sqlx::Error> {
-    sqlx::query("UPDATE nodes SET country_code = ?1 WHERE id = ?2")
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query("UPDATE nodes SET country_code = ?1 WHERE id = ?2 AND address = ?3")
         .bind(country_code)
         .bind(id)
+        .bind(address)
         .execute(pool)
         .await?;
-    Ok(())
+    Ok(result.rows_affected() > 0)
 }
 
 #[cfg(test)]
@@ -255,6 +257,18 @@ mod tests {
         assert_eq!(updated.protocol.as_deref(), Some("hysteria2"));
         assert_eq!(updated.address.as_deref(), Some("9.9.9.9:8443"));
         assert!(updated.country_code.is_none());
+        assert!(
+            !update_node_country_code(&pool, &created.id, "1.2.3.4:443", "US")
+                .await
+                .unwrap()
+        );
+        assert!(
+            update_node_country_code(&pool, &created.id, "9.9.9.9:8443", "GB")
+                .await
+                .unwrap()
+        );
+        let matched = get_node(&pool, &created.id).await.unwrap().unwrap();
+        assert_eq!(matched.country_code.as_deref(), Some("GB"));
 
         assert!(delete_node(&pool, &created.id).await.unwrap());
         assert!(!delete_node(&pool, &created.id).await.unwrap());

@@ -15,7 +15,7 @@ use uuid::Uuid;
 use chaos_core::subscription::{decode_subscription_body, parse_subscription_links};
 use chaos_store::{
     delete_subscription, get_subscription, insert_subscription, list_subscriptions,
-    replace_subscription_nodes, update_subscription_meta, NewSubscriptionNode, Node, Subscription,
+    update_subscription_meta, NewSubscriptionNode, Node, Subscription,
 };
 
 use crate::auth::{AdminUser, AuthUser};
@@ -23,9 +23,8 @@ use crate::error::ApiError;
 use crate::locale::RequestLocale;
 use crate::routes::nodes::{compatibility_warnings, ImportWarning};
 use crate::routes::orchestration::{
-    active_plan_references_any_node, mark_republish_if_published_node_added,
-    mark_republish_if_published_source_changed, orchestration_references_any_source,
-    orchestration_references_source,
+    active_plan_references_any_node, orchestration_references_any_source,
+    orchestration_references_source, published_tag_group_membership_changed,
 };
 use crate::state::AppState;
 
@@ -250,7 +249,7 @@ async fn import_subscription(
         insert_subscription(&state.pool, tag, url, "pending").await?
     };
 
-    match fetch_and_replace_nodes(&state, &sub.id, tag, url, locale).await {
+    match refresh_subscription_nodes(&state, &sub.id, locale).await {
         Ok((sub, nodes)) => Ok(Json(ImportSubscriptionResponse {
             subscription: SubscriptionDto::from_sub(
                 sub,
@@ -264,10 +263,7 @@ async fn import_subscription(
             ),
             nodes: nodes_with_warnings(nodes, locale),
         })),
-        Err(e) => {
-            let _ = update_subscription_meta(&state.pool, &sub.id, "error").await;
-            Err(e)
-        }
+        Err(e) => Err(e),
     }
 }
 
@@ -277,12 +273,7 @@ async fn refresh_subscription(
     RequestLocale(locale): RequestLocale,
     Path(id): Path<String>,
 ) -> Result<Json<ImportSubscriptionResponse>, ApiError> {
-    let sub = get_subscription(&state.pool, &id)
-        .await?
-        .ok_or_else(|| ApiError::not_found("not_found", locale))?;
-
-    let tag = sub.tag.as_deref();
-    match fetch_and_replace_nodes(&state, &sub.id, tag, &sub.url, locale).await {
+    match refresh_subscription_nodes(&state, &id, locale).await {
         Ok((sub, nodes)) => Ok(Json(ImportSubscriptionResponse {
             subscription: SubscriptionDto::from_sub(
                 sub,
@@ -296,10 +287,7 @@ async fn refresh_subscription(
             ),
             nodes: nodes_with_warnings(nodes, locale),
         })),
-        Err(e) => {
-            let _ = update_subscription_meta(&state.pool, &sub.id, "error").await;
-            Err(e)
-        }
+        Err(e) => Err(e),
     }
 }
 
@@ -340,10 +328,67 @@ async fn delete_subscription_handler(
     Ok(Json(DeleteSubscriptionResponse { deleted: true }))
 }
 
-/// Shared by the manual refresh route and the background auto-refresh task.
-/// Reuses node ids for unchanged links, guards nodes that runtime configuration
-/// references, and bumps republish markers when a published plan is affected.
-pub(crate) async fn fetch_and_replace_nodes(
+async fn refresh_subscription_nodes(
+    state: &AppState,
+    id: &str,
+    locale: Locale,
+) -> Result<(Subscription, Vec<Node>), ApiError> {
+    let _refresh_guard = state.lock_subscription_refresh(id).await;
+    if state.database_replaced() {
+        return Err(ApiError::conflict("database_restart_required", locale));
+    }
+    let sub = get_subscription(&state.pool, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("not_found", locale))?;
+    pull_subscription_nodes(state, &sub, false, locale).await
+}
+
+pub(crate) async fn refresh_due_subscription_nodes(
+    state: &AppState,
+    id: &str,
+    locale: Locale,
+) -> Result<Option<usize>, ApiError> {
+    let _refresh_guard = state.lock_subscription_refresh(id).await;
+    if state.database_replaced() {
+        return Ok(None);
+    }
+    let Some(sub) = get_subscription(&state.pool, id).await? else {
+        return Ok(None);
+    };
+    if sub.refresh_interval_hours <= 0
+        || !sub.next_refresh_at.as_deref().is_some_and(|next| {
+            chrono::DateTime::parse_from_rfc3339(next).is_ok_and(|next| next <= chrono::Utc::now())
+        })
+    {
+        return Ok(None);
+    }
+    let (_, nodes) = pull_subscription_nodes(state, &sub, true, locale).await?;
+    Ok(Some(nodes.len()))
+}
+
+async fn pull_subscription_nodes(
+    state: &AppState,
+    sub: &Subscription,
+    automatic: bool,
+    locale: Locale,
+) -> Result<(Subscription, Vec<Node>), ApiError> {
+    let result =
+        fetch_and_replace_nodes(state, &sub.id, sub.tag.as_deref(), &sub.url, locale).await;
+    let _runtime_guard = state.runtime_lock.lock().await;
+    if state.database_replaced() {
+        return Err(ApiError::conflict("database_restart_required", locale));
+    }
+    if result.is_err() {
+        let status = if automatic { "refresh_failed" } else { "error" };
+        let _ = update_subscription_meta(&state.pool, &sub.id, status).await;
+    }
+    if automatic {
+        chaos_store::mark_subscription_refreshed(&state.pool, &sub.id).await?;
+    }
+    result
+}
+
+async fn fetch_and_replace_nodes(
     state: &AppState,
     subscription_id: &str,
     sub_tag: Option<&str>,
@@ -353,26 +398,43 @@ pub(crate) async fn fetch_and_replace_nodes(
     let body = fetch_subscription_body(url, locale).await?;
     let text = decode_subscription_body(&body);
     let links = parse_subscription_links(&text);
+    reconcile_subscription_links(state, subscription_id, sub_tag, links, locale).await
+}
 
-    // Everything below mutates the node set the published plan and the source
-    // groups are built from, so it all runs under `runtime_lock`. The previous
-    // shape read the node set *before* taking the lock, which made the
-    // `ensure_removed_nodes_unreferenced` guard a check-then-act on a snapshot
-    // another request could already have replaced: a refresh could decide "no
-    // references" from a stale set and then delete nodes that a concurrent
-    // import had just put into a group.
+async fn reconcile_subscription_links(
+    state: &AppState,
+    subscription_id: &str,
+    sub_tag: Option<&str>,
+    links: Vec<String>,
+    locale: Locale,
+) -> Result<(Subscription, Vec<Node>), ApiError> {
     let _runtime_guard = state.runtime_lock.lock().await;
+    if state.database_replaced() {
+        return Err(ApiError::conflict("database_restart_required", locale));
+    }
+    if get_subscription(&state.pool, subscription_id)
+        .await?
+        .is_none()
+    {
+        return Err(ApiError::not_found("not_found", locale));
+    }
 
     // Reuse IDs for unchanged links so a published plan does not lose all of its
     // members on every refresh.
-    let existing = chaos_store::list_nodes(&state.pool).await?;
-    let mut ids_by_link: std::collections::HashMap<String, std::collections::VecDeque<String>> =
-        std::collections::HashMap::new();
-    for node in existing
+    let existing: Vec<Node> = chaos_store::list_nodes(&state.pool)
+        .await?
         .into_iter()
         .filter(|node| node.subscription_id.as_deref() == Some(subscription_id))
-    {
-        ids_by_link.entry(node.link).or_default().push_back(node.id);
+        .collect();
+    let mut ids_by_link: std::collections::HashMap<&str, std::collections::VecDeque<&str>> =
+        std::collections::HashMap::new();
+    let mut old_tags = std::collections::HashMap::new();
+    for node in &existing {
+        ids_by_link
+            .entry(&node.link)
+            .or_default()
+            .push_back(&node.id);
+        old_tags.insert(node.id.as_str(), node.tag.as_deref());
     }
 
     let mut new_nodes = Vec::with_capacity(links.len());
@@ -381,8 +443,9 @@ pub(crate) async fn fetch_and_replace_nodes(
         let address = chaos_core::link::detect_address(&link);
         let link_tag = chaos_core::link::detect_tag(&link);
         let id = ids_by_link
-            .get_mut(&link)
+            .get_mut(link.as_str())
             .and_then(std::collections::VecDeque::pop_front)
+            .map(str::to_string)
             .unwrap_or_else(|| Uuid::new_v4().to_string());
         let name =
             chaos_core::link::node_name(link_tag.as_deref(), sub_tag, protocol.as_deref(), &id);
@@ -396,12 +459,7 @@ pub(crate) async fn fetch_and_replace_nodes(
         });
     }
 
-    let old_node_ids: HashSet<String> = chaos_store::list_nodes(&state.pool)
-        .await?
-        .into_iter()
-        .filter(|node| node.subscription_id.as_deref() == Some(subscription_id))
-        .map(|node| node.id)
-        .collect();
+    let old_node_ids: HashSet<String> = existing.iter().map(|node| node.id.clone()).collect();
     let new_node_ids: HashSet<String> = new_nodes
         .iter()
         .filter_map(|node| node.id.clone())
@@ -410,25 +468,43 @@ pub(crate) async fn fetch_and_replace_nodes(
     let removed_ids: HashSet<String> = old_node_ids.difference(&new_node_ids).cloned().collect();
     ensure_removed_nodes_unreferenced(state, &removed_ids, locale).await?;
 
-    let mut nodes =
-        replace_subscription_nodes(&state.pool, subscription_id, "ok", &new_nodes).await?;
-
-    if !added_ids.is_empty() {
-        let _ = mark_republish_if_published_source_changed(state, "subscription", subscription_id)
-            .await?;
-        for node in new_nodes
-            .iter()
-            .filter(|node| node.id.as_deref().is_some_and(|id| added_ids.contains(id)))
-        {
-            let _ = mark_republish_if_published_node_added(
-                state,
-                node.id.as_deref().unwrap_or_default(),
-                Some(subscription_id),
-                node.tag.as_deref(),
-            )
-            .await?;
+    let mut changed_tags = Vec::new();
+    for node in &new_nodes {
+        let old = node.id.as_deref().and_then(|id| old_tags.get(id).copied());
+        if old != Some(node.tag.as_deref()) {
+            changed_tags.extend([old.flatten(), node.tag.as_deref()]);
         }
     }
+    for id in &removed_ids {
+        changed_tags.push(old_tags.get(id.as_str()).copied().flatten());
+    }
+    let mut needs_republish = published_tag_group_membership_changed(state, &changed_tags).await?;
+    if !needs_republish && (!added_ids.is_empty() || !removed_ids.is_empty()) {
+        if let Some(raw) =
+            chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_FLOW).await?
+        {
+            let document: chaos_core::orchestration::OrchestrationDocument =
+                serde_json::from_str(&raw)
+                    .map_err(|error| ApiError::internal_logged(locale, error))?;
+            needs_republish = document.nodes.iter().any(|node| {
+                use chaos_core::orchestration::{FlowNodeKind, GroupSource};
+                node.kind == FlowNodeKind::NodeGroup && node.data.sources.iter().any(|source| {
+                    matches!(source, GroupSource::Subscription { id, .. } if id == subscription_id)
+                })
+            });
+        }
+    }
+    let mut nodes = chaos_store::subscriptions::reconcile_subscription_nodes(
+        &state.pool,
+        subscription_id,
+        "ok",
+        &new_nodes,
+        needs_republish,
+    )
+    .await?;
+    let sub = get_subscription(&state.pool, subscription_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("not_found", locale))?;
 
     drop(_runtime_guard);
 
@@ -440,22 +516,17 @@ pub(crate) async fn fetch_and_replace_nodes(
 
     if chaos_core::geoip::enabled() && !geo_pairs.is_empty() {
         let geo = chaos_core::geoip::batch_lookup_country(&geo_pairs).await;
-        for (node_id, cc) in &geo {
-            let _ = chaos_store::update_node_country_code(&state.pool, node_id, cc).await;
-        }
-        // Patch country_code into returned nodes.
-        for n in &mut nodes {
-            if let Some(cc) = geo.get(&n.id) {
-                n.country_code = Some(cc.clone());
+        for node in &mut nodes {
+            if let Some((address, cc)) = node.address.as_deref().zip(geo.get(&node.id)) {
+                if chaos_store::update_node_country_code(&state.pool, &node.id, address, cc)
+                    .await
+                    .unwrap_or(false)
+                {
+                    node.country_code = Some(cc.clone());
+                }
             }
         }
     }
-
-    let sub = get_subscription(&state.pool, subscription_id)
-        .await?
-        .ok_or_else(|| {
-            ApiError::internal_logged(locale, "subscription disappeared after replace")
-        })?;
 
     Ok((sub, nodes))
 }
@@ -690,7 +761,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
-    use chaos_store::{connect, migrate};
+    use chaos_store::{connect, migrate, replace_subscription_nodes};
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
@@ -763,6 +834,41 @@ mod tests {
                 "{allowed} should be allowed as a public address"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn scheduled_refresh_skips_a_subscription_rescheduled_after_selection() {
+        let (_, state) = test_app().await;
+        let sub = insert_subscription(&state.pool, None, "https://example.invalid/sub", "ok")
+            .await
+            .unwrap();
+        sqlx::query("UPDATE subscriptions SET refresh_interval_hours = 1, next_refresh_at = ?1 WHERE id = ?2")
+            .bind("2000-01-01T00:00:00+00:00")
+            .bind(&sub.id)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+        let due = chaos_store::list_subscriptions_due_for_refresh(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(due.len(), 1);
+        let updated = chaos_store::set_subscription_refresh_schedule(&state.pool, &sub.id, 12)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            refresh_due_subscription_nodes(&state, &due[0].id, Locale::En)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let current = get_subscription(&state.pool, &sub.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(current.next_refresh_at, updated.next_refresh_at);
+        assert!(current.last_refreshed_at.is_none());
+        assert_eq!(current.status, "ok");
     }
 
     #[test]
@@ -1002,6 +1108,60 @@ mod tests {
     }
 
     /// Integration: insert subscription + replace nodes without live HTTP.
+    #[tokio::test]
+    async fn refresh_marks_published_tag_group_when_a_retained_node_changes_tag() {
+        let (_, state) = test_app().await;
+        let sub = insert_subscription(&state.pool, None, "https://example.invalid/sub", "ok")
+            .await
+            .unwrap();
+        let link = "trojan://test@host.example:443#upstream";
+        replace_subscription_nodes(
+            &state.pool,
+            &sub.id,
+            "ok",
+            &[NewSubscriptionNode {
+                id: Some("retained".into()),
+                name: "retained".into(),
+                tag: Some("manual".into()),
+                link: link.into(),
+                protocol: Some("trojan".into()),
+                address: None,
+            }],
+        )
+        .await
+        .unwrap();
+        let group = chaos_store::insert_group(&state.pool, "edge", "fixed", Some("manual"), 0)
+            .await
+            .unwrap();
+        let published = serde_json::json!({
+            "version": 5,
+            "nodes": [{"id":"edge", "type":"node_group", "position":{"x":0,"y":0},
+                "data":{"sources":[{"kind":"group","id":group.id,"weight":1}]}}],
+            "edges": []
+        });
+        chaos_store::set_meta(
+            &state.pool,
+            chaos_store::META_ORCHESTRATION_FLOW,
+            &published.to_string(),
+        )
+        .await
+        .unwrap();
+
+        let (_, nodes) =
+            reconcile_subscription_links(&state, &sub.id, None, vec![link.into()], Locale::En)
+                .await
+                .unwrap();
+        assert_eq!(nodes[0].id, "retained");
+        assert_eq!(nodes[0].tag.as_deref(), Some("upstream"));
+        assert_eq!(
+            chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_NEEDS_REPUBLISH)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("true")
+        );
+    }
+
     #[tokio::test]
     async fn store_backed_refresh_path_via_replace() {
         let (app, state) = test_app().await;

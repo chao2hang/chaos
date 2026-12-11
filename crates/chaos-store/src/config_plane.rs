@@ -63,6 +63,10 @@ pub struct OrchestrationPublicationSnapshot {
     pub needs_republish: Option<String>,
     pub legacy_flow: Option<String>,
     pub initialized: Option<String>,
+    /// Added to the pending record in the same transaction as the new plan.
+    /// Old records lack this field because they were written before commit.
+    #[serde(default)]
+    pub committed: bool,
 }
 
 // --- meta ---
@@ -195,6 +199,27 @@ pub async fn publish_orchestration_v2(
     pool: &SqlitePool,
     plan: &PublishedOrchestrationPlan,
 ) -> Result<PublishedOrchestration> {
+    publish_orchestration(pool, plan, None).await
+}
+
+pub async fn publish_orchestration_v2_pending(
+    pool: &SqlitePool,
+    plan: &PublishedOrchestrationPlan,
+    snapshot: &OrchestrationPublicationSnapshot,
+) -> Result<PublishedOrchestration> {
+    let pending = serde_json::to_string(&OrchestrationPublicationSnapshot {
+        committed: true,
+        ..snapshot.clone()
+    })
+    .context("serialize pending orchestration publication")?;
+    publish_orchestration(pool, plan, Some(&pending)).await
+}
+
+async fn publish_orchestration(
+    pool: &SqlitePool,
+    plan: &PublishedOrchestrationPlan,
+    pending: Option<&str>,
+) -> Result<PublishedOrchestration> {
     let mut tx = pool.begin().await.context("begin orchestration publish")?;
 
     // `groups` is the reusable source-group catalog. Runtime groups belong to the
@@ -255,6 +280,16 @@ pub async fn publish_orchestration_v2(
         .execute(&mut *tx)
         .await
         .context("clear orchestration republish marker")?;
+    if let Some(pending) = pending {
+        // Do not replace a rollback snapshot left by a failed restore or a
+        // canceled request. A restart must finish recovering it first.
+        sqlx::query("INSERT INTO config_meta (key, value) VALUES (?, ?)")
+            .bind(META_ORCHESTRATION_PENDING)
+            .bind(pending)
+            .execute(&mut *tx)
+            .await
+            .context("record committed orchestration publication")?;
+    }
 
     tx.commit().await.context("commit orchestration publish")?;
     Ok(PublishedOrchestration { group_ids })
@@ -272,6 +307,7 @@ pub async fn snapshot_orchestration_publication(
         needs_republish: get_meta(pool, META_ORCHESTRATION_NEEDS_REPUBLISH).await?,
         legacy_flow: get_meta(pool, META_ORCHESTRATION_FLOW_LEGACY).await?,
         initialized: get_meta(pool, META_ORCHESTRATION_V2_INITIALIZED).await?,
+        committed: false,
     })
 }
 
@@ -848,7 +884,7 @@ mod tests {
         replace_routing_rules(&pool, &[], "direct").await.unwrap();
 
         let plan = PublishedOrchestrationPlan {
-            document: r#"{"version":2,"nodes":[],"edges":[],"viewport":{"x":0,"y":0,"zoom":1}}"#
+            document: r#"{"version":2,"nodes":[{"id":"direct","type":"builtin","position":{"x":0,"y":0},"data":{"builtin":"direct"}}],"edges":[],"viewport":{"x":0,"y":0,"zoom":1}}"#
                 .to_string(),
             groups: vec![],
             routing: vec![],
@@ -865,6 +901,41 @@ mod tests {
                 .unwrap()
                 .as_deref(),
             Some("direct")
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_marker_conflict_cannot_commit_the_candidate() {
+        let pool = connect("sqlite::memory:").await.unwrap();
+        migrate(&pool).await.unwrap();
+        let snapshot = snapshot_orchestration_publication(&pool).await.unwrap();
+        set_meta(&pool, META_ORCHESTRATION_PENDING, "existing")
+            .await
+            .unwrap();
+        let candidate = PublishedOrchestrationPlan {
+            document: "candidate".into(),
+            groups: vec![],
+            routing: vec![],
+        };
+        assert!(
+            publish_orchestration_v2_pending(&pool, &candidate, &snapshot)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            get_meta(&pool, META_ORCHESTRATION_FLOW).await.unwrap(),
+            snapshot.flow
+        );
+        assert_eq!(
+            get_meta(&pool, META_ORCHESTRATION_PLAN).await.unwrap(),
+            snapshot.plan
+        );
+        assert_eq!(
+            get_meta(&pool, META_ORCHESTRATION_PENDING)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("existing")
         );
     }
 

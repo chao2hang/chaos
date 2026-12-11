@@ -225,78 +225,82 @@ async fn get_orchestration(
     RequestLocale(locale): RequestLocale,
 ) -> Result<Json<OrchestrationResponse>, ApiError> {
     user.require_scope("orchestration:read", locale)?;
-    // Drafts are intentionally preferred in the editor, while runtime only ever
-    // consumes META_ORCHESTRATION_FLOW (the last successful publication).
-    let sources = [
-        (
-            "draft",
-            chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_DRAFT).await?,
-        ),
-        (
-            "published",
-            chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_FLOW).await?,
-        ),
-        (
-            "legacy",
-            chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_FLOW_LEGACY).await?,
-        ),
-    ];
+    // A fallback is only safe when there is no draft. Serving a published
+    // graph on draft read errors lets the next Save overwrite a newer or
+    // corrupted draft which the operator never saw.
+    let document = if let Some(draft) = load_draft(&state, locale).await? {
+        draft
+    } else if let Some(published) =
+        crate::routes::runtime::load_published_graph(&state, locale).await?
+    {
+        normalize_document(published.document)
+    } else if let Some(raw) =
+        chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_FLOW).await?
+    {
+        // Read an unmarked flow for the editor, but never promote it to a
+        // runtime publication: older profile activation also wrote this row.
+        let (document, _) = crate::routes::runtime::compile_published_document(&raw, locale)?;
+        normalize_document(document)
+    } else if let Some(raw) =
+        chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_FLOW_LEGACY).await?
+    {
+        normalize_document(read_persisted_document(&raw, "legacy", locale)?)
+    } else {
+        OrchestrationDocument::default()
+    };
     let needs_republish =
         chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_NEEDS_REPUBLISH)
             .await?
             .as_deref()
             == Some("true");
-
-    // A persisted document this build cannot read must never be answered with
-    // the default skeleton. The editor would render a valid-looking empty graph
-    // (start → end → direct), `needs_republish` would be false, and the next
-    // Save/Publish from that screen would replace a working routing table with
-    // "everything direct". This is exactly what a rollback leaves behind when
-    // the previous release wrote a document with a newer schema.
-    //
-    // An unreadable *draft* is a different story from an unreadable published
-    // graph: the runtime does not consume the draft, so the editor can fall back
-    // to the published graph (which is what the data plane is running) instead
-    // of locking the operator out of the only screen that could fix it.
-    let mut last_error: Option<&str> = None;
-    for (source, raw) in sources {
-        let Some(raw) = raw else { continue };
-        match serde_json::from_str::<OrchestrationDocument>(&raw) {
-            Ok(document) if document.version > ORCHESTRATION_VERSION => {
-                tracing::error!(
-                    source,
-                    version = document.version,
-                    supported = ORCHESTRATION_VERSION,
-                    "persisted orchestration document is newer than this build"
-                );
-                last_error = Some("unsupported_version");
-            }
-            Ok(document) => {
-                if source != "draft" {
-                    tracing::warn!(
-                        source,
-                        "falling back to the published orchestration graph: the draft is unreadable"
-                    );
-                }
-                return Ok(Json(OrchestrationResponse {
-                    document: normalize_document(document),
-                    needs_republish,
-                }));
-            }
-            Err(error) => {
-                tracing::error!(source, error = %error, "invalid persisted orchestration document");
-                last_error = Some("orchestration_document_unreadable");
-            }
-        }
-    }
-
-    if let Some(code) = last_error {
-        return Err(ApiError::coded(StatusCode::CONFLICT, code, locale));
-    }
     Ok(Json(OrchestrationResponse {
-        document: OrchestrationDocument::default(),
+        document,
         needs_republish,
     }))
+}
+
+async fn load_draft(
+    state: &AppState,
+    locale: chaos_i18n::Locale,
+) -> Result<Option<OrchestrationDocument>, ApiError> {
+    chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_DRAFT)
+        .await?
+        .map(|raw| read_persisted_document(&raw, "draft", locale).map(normalize_document))
+        .transpose()
+}
+
+pub(crate) fn read_persisted_document(
+    raw: &str,
+    source: &str,
+    locale: chaos_i18n::Locale,
+) -> Result<OrchestrationDocument, ApiError> {
+    let unreadable = || ApiError::conflict("orchestration_document_unreadable", locale);
+    let document: OrchestrationDocument = serde_json::from_str(raw).map_err(|error| {
+        tracing::error!(source, error = %error, "invalid persisted orchestration document");
+        unreadable()
+    })?;
+    if document.version > ORCHESTRATION_VERSION {
+        tracing::error!(
+            source,
+            version = document.version,
+            "persisted orchestration document is newer than this build"
+        );
+        return Err(ApiError::conflict("unsupported_version", locale));
+    }
+    if document.nodes.is_empty() {
+        tracing::error!(source, "stored orchestration document has no nodes");
+        return Err(unreadable());
+    }
+    let document = chaos_core::orchestration::migrate_orchestration_document(document);
+    check_document_limits(&document, locale).map_err(|error| {
+        tracing::error!(
+            source,
+            code = error.code,
+            "stored orchestration exceeds document limits"
+        );
+        unreadable()
+    })?;
+    Ok(document)
 }
 
 async fn put_orchestration(
@@ -314,6 +318,7 @@ async fn put_orchestration(
     // scope; JWT callers are unaffected (`has_scope` is always true for them).
     admin.require_scope("orchestration:publish", locale)?;
     let _runtime_guard = state.runtime_lock.lock().await;
+    load_draft(&state, locale).await?;
     // Same hazard as publish: `{}` deserializes to an all-default document, and
     // normalizing it then stores the start/end/direct skeleton over whatever the
     // operator had in the editor. Reuse the shared envelope parser so an empty
@@ -719,6 +724,7 @@ async fn publish_document(
     admin.require_admin(locale)?;
     admin.require_scope("orchestration:publish", locale)?;
     let _runtime_guard = state.runtime_lock.lock().await;
+    load_draft(&state, locale).await?;
     let document = normalize_document(payload.into_document(locale)?);
     check_document_limits(&document, locale)?;
     let catalog = SourceCatalog::load(&state).await?;
@@ -739,33 +745,16 @@ async fn publish_document(
             .into_iter()
             .filter(|issue| issue.severity == "warning")
             .collect();
-    let failed_draft = serde_json::to_string(&document)
-        .map_err(|error| ApiError::internal_logged(locale, error))?;
     let snapshot = chaos_store::snapshot_orchestration_publication(&state.pool).await?;
-    let pending = serde_json::to_string(&snapshot)
-        .map_err(|error| ApiError::internal_logged(locale, error))?;
-    chaos_store::set_meta(
-        &state.pool,
-        chaos_store::META_ORCHESTRATION_PENDING,
-        &pending,
-    )
-    .await?;
-
-    if let Err(error) = chaos_store::publish_orchestration_v2(&state.pool, &plan).await {
-        if let Err(clear_error) =
-            chaos_store::delete_meta(&state.pool, chaos_store::META_ORCHESTRATION_PENDING).await
-        {
-            tracing::error!(error = %clear_error, "failed to clear aborted orchestration publication");
-        }
-        return Err(ApiError::from(error));
-    }
+    chaos_store::config_plane::publish_orchestration_v2_pending(&state.pool, &plan, &snapshot)
+        .await?;
     let applied = match crate::routes::runtime::apply_current_config_locked(&state, locale).await {
         Ok(applied) => applied,
         Err(error) => {
             let restored = chaos_store::restore_orchestration_publication(
                 &state.pool,
                 &snapshot,
-                &failed_draft,
+                &plan.document,
             )
             .await;
             if let Err(restore_error) = &restored {
@@ -787,6 +776,7 @@ async fn publish_document(
 }
 
 pub(crate) async fn recover_pending_publication(state: &AppState) -> anyhow::Result<()> {
+    let _runtime_guard = state.runtime_lock.lock().await;
     let Some(raw) =
         chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_PENDING).await?
     else {
@@ -795,16 +785,20 @@ pub(crate) async fn recover_pending_publication(state: &AppState) -> anyhow::Res
     let snapshot: chaos_store::OrchestrationPublicationSnapshot = serde_json::from_str(&raw)?;
     let current_flow =
         chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_FLOW).await?;
-
-    // The marker can be durable before the publication transaction starts.
-    // If the active flow is still the snapshot, no candidate was committed.
-    if current_flow == snapshot.flow {
-        chaos_store::delete_meta(&state.pool, chaos_store::META_ORCHESTRATION_PENDING).await?;
-        return Ok(());
+    // Old releases wrote the marker before committing. In that format compare
+    // the expanded plan as well as the graph: the same graph may now select
+    // different group members or weights.
+    if !snapshot.committed && current_flow == snapshot.flow {
+        let current_plan =
+            chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_PLAN).await?;
+        if current_plan == snapshot.plan {
+            chaos_store::delete_meta(&state.pool, chaos_store::META_ORCHESTRATION_PENDING).await?;
+            return Ok(());
+        }
     }
 
     tracing::warn!("recovering interrupted orchestration publication");
-    match crate::routes::runtime::apply_current_config(state, chaos_i18n::Locale::En).await {
+    match crate::routes::runtime::apply_current_config_locked(state, chaos_i18n::Locale::En).await {
         Ok(_) => {
             chaos_store::delete_meta(&state.pool, chaos_store::META_ORCHESTRATION_PENDING).await?;
             tracing::info!("interrupted orchestration publication applied successfully");
@@ -822,7 +816,8 @@ pub(crate) async fn recover_pending_publication(state: &AppState) -> anyhow::Res
             chaos_store::restore_orchestration_publication(&state.pool, &snapshot, &failed_draft)
                 .await?;
             if let Err(restore_apply_error) =
-                crate::routes::runtime::apply_current_config(state, chaos_i18n::Locale::En).await
+                crate::routes::runtime::apply_current_config_locked(state, chaos_i18n::Locale::En)
+                    .await
             {
                 tracing::error!(
                     code = restore_apply_error.code,
@@ -2050,6 +2045,12 @@ mod tests {
         );
     }
 
+    fn legacy_pending_marker(snapshot: &chaos_store::OrchestrationPublicationSnapshot) -> String {
+        let mut value = serde_json::to_value(snapshot).unwrap();
+        value.as_object_mut().unwrap().remove("committed");
+        value.to_string()
+    }
+
     #[tokio::test]
     async fn startup_clears_pending_marker_when_publication_never_committed() {
         let pool = chaos_store::connect("sqlite::memory:").await.unwrap();
@@ -2061,18 +2062,86 @@ mod tests {
         chaos_store::set_meta(
             &state.pool,
             chaos_store::META_ORCHESTRATION_PENDING,
-            &serde_json::to_string(&snapshot).unwrap(),
+            &legacy_pending_marker(&snapshot),
         )
         .await
         .unwrap();
 
         recover_pending_publication(&state).await.unwrap();
         assert!(
-            chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_PENDING,)
+            chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_PENDING)
                 .await
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn startup_recovers_same_graph_publications() {
+        // A transactional marker proves commit even if the expanded plan also
+        // happens to be identical; legacy markers have to compare the plan.
+        for (legacy_marker, changed_members) in [(false, false), (false, true), (true, true)] {
+            let pool = chaos_store::connect("sqlite::memory:").await.unwrap();
+            chaos_store::migrate(&pool).await.unwrap();
+            let state = AppState::new(pool, "test-secret".into());
+            let catalog = SourceCatalog {
+                node_ids: HashSet::from(["n1".to_string()]),
+                ..SourceCatalog::default()
+            };
+            let (_, mut plan) = prepare_publish_plan(group_document(&["n1"]), &catalog).unwrap();
+            chaos_store::publish_orchestration_v2(&state.pool, &plan)
+                .await
+                .unwrap();
+            let snapshot = chaos_store::snapshot_orchestration_publication(&state.pool)
+                .await
+                .unwrap();
+            if changed_members {
+                plan.groups[0].members.push(("n2".into(), 1));
+            }
+            if legacy_marker {
+                chaos_store::set_meta(
+                    &state.pool,
+                    chaos_store::META_ORCHESTRATION_PENDING,
+                    &legacy_pending_marker(&snapshot),
+                )
+                .await
+                .unwrap();
+                chaos_store::publish_orchestration_v2(&state.pool, &plan)
+                    .await
+                    .unwrap();
+            } else {
+                chaos_store::config_plane::publish_orchestration_v2_pending(
+                    &state.pool,
+                    &plan,
+                    &snapshot,
+                )
+                .await
+                .unwrap();
+            }
+            let current = chaos_store::snapshot_orchestration_publication(&state.pool)
+                .await
+                .unwrap();
+            assert_eq!(current.flow, snapshot.flow);
+            assert_eq!(current.plan != snapshot.plan, changed_members);
+
+            // Force recovery's apply to fail without attempting to invoke dae.
+            state.mark_database_replaced();
+            recover_pending_publication(&state).await.unwrap();
+            let restored = chaos_store::snapshot_orchestration_publication(&state.pool)
+                .await
+                .unwrap();
+            assert_eq!(
+                restored.plan, snapshot.plan,
+                "legacy marker: {legacy_marker}"
+            );
+            assert_eq!(restored.draft.as_deref(), Some(plan.document.as_str()));
+            assert!(
+                chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_PENDING)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
     }
 
     /// A body that carries neither the graph nor a `document` envelope must be
@@ -2325,72 +2394,67 @@ mod tests {
         (status, json)
     }
 
-    /// A corrupt *draft* must not lock the operator out of the editor: the
-    /// published graph is what the data plane runs, so it is a safe fallback.
-    /// (The reverse — unreadable *published* graph — is refused, see the test
-    /// below.)
     #[tokio::test]
-    async fn get_orchestration_falls_back_to_the_published_graph_when_the_draft_is_corrupt() {
+    async fn unreadable_draft_blocks_editor_and_cannot_be_overwritten_by_save_or_publish() {
         use axum::body::Body;
-        use axum::http::{Request, StatusCode};
+        use axum::http::Request;
         use http_body_util::BodyExt;
         use tower::ServiceExt;
 
-        let (app, state, key) = app_with_api_key(&["orchestration:read"]).await;
-        let published = OrchestrationDocument {
-            version: ORCHESTRATION_VERSION,
-            nodes: vec![
-                start_node(),
-                end_node(),
-                group_node(
-                    "group-published",
-                    "Published",
-                    vec![GroupSource::Node {
-                        id: "n1".into(),
-                        weight: 1,
-                    }],
-                ),
-                direct_node(),
-            ],
-            edges: vec![FlowEdge::new("end-direct", "end", "direct")],
-            viewport: chaos_core::orchestration::FlowViewport::default(),
-        };
+        let (app, state, key) =
+            app_with_api_key(&["orchestration:read", "orchestration:publish"]).await;
+        let published = serde_json::to_string(&group_document(&["n1"])).unwrap();
         chaos_store::set_meta(
             &state.pool,
             chaos_store::META_ORCHESTRATION_FLOW,
-            &serde_json::to_string(&published).unwrap(),
-        )
-        .await
-        .unwrap();
-        chaos_store::set_meta(
-            &state.pool,
-            chaos_store::META_ORCHESTRATION_DRAFT,
-            r#"{"version":9,"nodes":[{"id":"x","type":"quantum_rule"}]}"#,
+            &published,
         )
         .await
         .unwrap();
 
-        let res = app
-            .oneshot(
-                Request::builder()
-                    .uri("/api/v1/orchestration")
-                    .header("authorization", format!("Bearer {key}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        let bytes = res.into_body().collect().await.unwrap().to_bytes();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert!(
-            body["nodes"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|node| node["id"] == "group-published"),
-            "editor must open the published graph, got {body}"
-        );
+        for (stored, expected_code) in [
+            ("not json", "orchestration_document_unreadable"),
+            ("{}", "orchestration_document_unreadable"),
+            (
+                r#"{"version":99,"nodes":[],"edges":[]}"#,
+                "unsupported_version",
+            ),
+        ] {
+            chaos_store::set_meta(&state.pool, chaos_store::META_ORCHESTRATION_DRAFT, stored)
+                .await
+                .unwrap();
+            for (method, uri) in [
+                ("GET", "/api/v1/orchestration"),
+                ("PUT", "/api/v1/orchestration"),
+                ("POST", "/api/v1/orchestration/publish"),
+            ] {
+                let res = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(uri)
+                            .header("authorization", format!("Bearer {key}"))
+                            .header("content-type", "application/json")
+                            .body(Body::from(published.clone()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = res.status();
+                let bytes = res.into_body().collect().await.unwrap().to_bytes();
+                let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(status, StatusCode::CONFLICT, "{method}: {body}");
+                assert_eq!(body["error"]["code"], expected_code);
+            }
+            assert_eq!(
+                chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_DRAFT)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(stored)
+            );
+        }
     }
 
     /// A stored document this build cannot parse must come back as an explicit

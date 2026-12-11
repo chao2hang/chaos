@@ -582,10 +582,11 @@ fn split_host_port(addr: &str) -> Option<(String, Option<String>)> {
         if host.is_empty() {
             return None;
         }
-        let port = tail
-            .strip_prefix(':')
-            .filter(|p| is_port_spec(p))
-            .map(|p| p.to_string());
+        let port = if tail.is_empty() {
+            None
+        } else {
+            Some(tail.strip_prefix(':')?.to_string())
+        };
         return Some((host.to_string(), port));
     }
     // A bare IPv6 literal parses as an address and carries no port.
@@ -594,28 +595,9 @@ fn split_host_port(addr: &str) -> Option<(String, Option<String>)> {
     }
     // IPv4 / hostname with a trailing port (or port range).
     match addr.rsplit_once(':') {
-        Some((host, port)) if !host.is_empty() && is_port_spec(port) => {
-            Some((host.to_string(), Some(port.to_string())))
-        }
+        Some((host, port)) if !host.is_empty() => Some((host.to_string(), Some(port.to_string()))),
         _ => Some((addr.to_string(), None)),
     }
-}
-
-/// Whether `spec` is a port number, range, or comma-separated union of both
-/// (`443`, `30000-30049`, `30000-30049,31000-31049`) — the shapes the dae
-/// grammar and its outbound URI parser accept after `host:`. Guards the
-/// rendered `dport(...)` expressions against config-grammar injection.
-fn is_port_spec(spec: &str) -> bool {
-    !spec.is_empty()
-        && spec.split(',').all(|part| match part.split_once('-') {
-            Some((start, end)) => {
-                !start.is_empty()
-                    && !end.is_empty()
-                    && start.bytes().all(|b| b.is_ascii_digit())
-                    && end.bytes().all(|b| b.is_ascii_digit())
-            }
-            None => part.bytes().all(|b| b.is_ascii_digit()),
-        })
 }
 
 /// Hostname shape dae's `domain()` matcher accepts without quoting.
@@ -656,22 +638,26 @@ fn dae_domain_literal(host: &str) -> Option<String> {
     }
 }
 
-/// `spec` must be a port (1..=65535), a range, or a comma-separated union of
-/// both, with every range ascending. Anything else (`99999`, `0`, `30049-30000`)
-/// parses in dae but can never match a connection, which silently disables the
-/// bypass rule and puts the node's own dialer back into the tproxy loop.
-fn is_usable_port_spec(spec: &str) -> bool {
-    let port = |part: &str| -> Option<u32> {
+fn normalize_bypass_ports(spec: &str, port_hopping: bool) -> Option<String> {
+    let port = |part: &str| -> Option<u16> {
         if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
-        part.parse::<u32>().ok().filter(|p| (1..=65535).contains(p))
+        part.parse::<u16>().ok().filter(|&port| port != 0)
     };
-    !spec.is_empty()
-        && spec.split(',').all(|part| match part.split_once('-') {
-            Some((start, end)) => matches!((port(start), port(end)), (Some(a), Some(b)) if a <= b),
-            None => port(part).is_some(),
-        })
+    if !port_hopping {
+        return Some(port(spec)?.to_string());
+    }
+    let mut ports = Vec::new();
+    for part in spec.split(',') {
+        if let Some((a, b)) = part.split_once('-') {
+            let (a, b) = (port(a)?, port(b)?);
+            ports.push(format!("{}-{}", a.min(b), a.max(b)));
+        } else {
+            ports.push(port(part)?.to_string());
+        }
+    }
+    Some(ports.join(","))
 }
 
 /// Routing expression that keeps one node's own server endpoint out of the
@@ -702,10 +688,12 @@ pub fn node_bypass_rule(link: &str) -> Option<String> {
         }
     };
     Some(match port {
-        Some(port) if is_usable_port_spec(&port) => format!("{target} && dport({port})"),
-        // Out-of-range / reversed ports render a rule that can never match;
-        // fall back to the unscoped host rule so the bypass still works.
-        _ => target,
+        Some(port) => {
+            let port_hopping = crate::link::detect_protocol(link).as_deref() == Some("hysteria2");
+            let port = normalize_bypass_ports(&port, port_hopping)?;
+            format!("{target} && dport({port})")
+        }
+        None => target,
     })
 }
 
@@ -890,15 +878,9 @@ mod tests {
             split_host_port("[2001:db8::1]:30000-30049"),
             Some(("2001:db8::1".into(), Some("30000-30049".into())))
         );
-        // Malformed specs fall back to "no port" so the whole endpoint stays
-        // reachable through an unscoped bypass rule.
-        assert_eq!(
-            split_host_port("example.com:-"),
-            Some(("example.com:-".into(), None))
-        );
         assert_eq!(
             split_host_port("example.com:1-2-3"),
-            Some(("example.com:1-2-3".into(), None))
+            Some(("example.com".into(), Some("1-2-3".into())))
         );
     }
 
@@ -959,8 +941,8 @@ mod tests {
         assert!(!routing.contains("evil.com)"));
         assert!(!routing.contains("domain(YWVzLTI1Ni1nY206"));
         assert!(!routing.contains("dip(1.2.3.4) -> must_direct\n  domain(x.com)"));
-        // Only the default pname rule remains: no injected and no unusable rule.
-        assert_eq!(routing.matches("-> must_direct").count(), 1);
+        assert!(routing.contains("dip(1.2.3.4) && dport(8388) -> must_direct"));
+        assert_eq!(routing.matches("-> must_direct").count(), 2);
     }
 
     /// dae's lexer reads `\'` as an escaped quote and a trailing `\\` as a line
@@ -1018,7 +1000,7 @@ mod tests {
     }
 
     #[test]
-    fn drops_unusable_ports_but_keeps_the_host_bypass() {
+    fn invalid_ports_never_broaden_the_bypass() {
         let s = render_minimal_dae_config(&[
             NodeForConfig {
                 id: "a".into(),
@@ -1036,12 +1018,12 @@ mod tests {
                 link: "trojan://u@example.net:0".into(),
             },
         ]);
-        assert!(s.contains("dip(1.2.3.4) -> must_direct"));
-        assert!(s.contains("domain(example.com) -> must_direct"));
-        assert!(s.contains("domain(example.net) -> must_direct"));
-        assert!(!s.contains("dport(99999)"));
-        assert!(!s.contains("dport(30049-30000)"));
-        assert!(!s.contains("dport(0)"));
+        assert!(!s.contains("dip(1.2.3.4)"));
+        assert!(!s.contains("domain(example.com) -> must_direct"));
+        assert!(!s.contains("domain(example.net)"));
+        assert!(s.contains("domain(example.com) && dport(30000-30049) -> must_direct"));
+        assert_eq!(node_bypass_rule("trojan://u@[2001:db8::1]:"), None);
+        assert_eq!(node_bypass_rule("trojan://u@[2001:db8::1]:abc"), None);
     }
 
     #[test]

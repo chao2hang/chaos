@@ -55,7 +55,7 @@ pub use users::{
 
 use anyhow::{Context, Result};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 /// Connect to SQLite using `database_url` (e.g. `sqlite:./data/chaos.db?mode=rwc`
@@ -96,6 +96,28 @@ fn secure_database_paths(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Resolve the actual main database opened by SQLite, not a second parsing of
+/// its URL (which can contain percent escapes, URI parameters, or a relative
+/// filename). An empty filename is SQLite's representation of a non-file DB.
+/// A file-backed database that cannot be resolved is an error, not a memory DB.
+pub async fn database_file(pool: &SqlitePool) -> Result<Option<PathBuf>> {
+    let path: String =
+        sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main'")
+            .fetch_one(pool)
+            .await
+            .context("locate SQLite main database")?;
+    if path.is_empty() {
+        return Ok(None);
+    }
+    let path = tokio::fs::canonicalize(&path)
+        .await
+        .with_context(|| format!("resolve SQLite database file {path}"))?;
+    if !tokio::fs::metadata(&path).await?.is_file() {
+        anyhow::bail!("SQLite database path is not a file: {}", path.display());
+    }
+    Ok(Some(path))
+}
+
 /// Migrations compiled into this binary. Kept in one place so `migrate()` and
 /// [`schema_version`] can never disagree about what this build understands.
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
@@ -108,13 +130,17 @@ pub async fn migrate(pool: &SqlitePool) -> Result<()> {
         // sqlx refuses to open a schema that has applied migrations it does not
         // ship. The raw error names only the version number, so say what to do
         // with it — systemd will retry this binary forever otherwise.
-        Err(sqlx::migrate::MigrateError::VersionMissing(version)) => {
-            anyhow::bail!(
-                "database schema is at migration {version}, newer than this build (max {}); \
-                 this binary cannot serve that database — deploy the newer chaos release, or \
-                 restore the database backup taken before the upgrade",
-                schema_version()
-            );
+        Err(error @ sqlx::migrate::MigrateError::VersionMissing(version))
+            if version > schema_version() =>
+        {
+            return Err(error).with_context(|| {
+                format!(
+                    "database schema is at migration {version}, newer than this build (max {}); \
+                     this binary cannot serve that database — deploy the newer chaos release, or \
+                     restore the database backup taken before the upgrade",
+                    schema_version()
+                )
+            });
         }
         Err(error) => {
             return Err(error).context("failed to run database migrations");
@@ -190,6 +216,33 @@ fn sqlite_file_path(database_url: &str) -> Option<&Path> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn database_file_uses_sqlite_main_filename_not_the_url() {
+        let relative = PathBuf::from(format!("target/chaos-db-path-{}", std::process::id()));
+        std::fs::create_dir_all(&relative).unwrap();
+        let db = relative.join("a b?#.db");
+        let pool = connect(&format!(
+            "sqlite://{}/a%20b%3F%23.db?mode=rwc",
+            relative.display()
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            database_file(&pool).await.unwrap(),
+            Some(db.canonicalize().unwrap())
+        );
+        // A missing file after opening is an error, not an in-memory database.
+        std::fs::rename(&db, relative.join("moved.db")).unwrap();
+        assert!(database_file(&pool).await.is_err());
+        pool.close().await;
+        std::fs::remove_dir_all(relative).unwrap();
+
+        for url in ["sqlite::memory:", "sqlite://named?mode=memory&cache=shared"] {
+            let pool = connect(url).await.unwrap();
+            assert_eq!(database_file(&pool).await.unwrap(), None);
+        }
+    }
 
     #[tokio::test]
     async fn migrate_creates_users_table() {

@@ -64,7 +64,9 @@ pub fn link_compatibility_warnings(link: &str) -> Vec<&'static str> {
     let mut warnings = Vec::new();
     // No endpoint the routing grammar can express → no `must_direct` bypass →
     // the node's own dialer connection is hijacked by tproxy and loops.
-    if detect_address(link).is_some() && crate::config_render::node_bypass_rule(link).is_none() {
+    if (is_shadowsocks(scheme) || detect_address(link).is_some())
+        && crate::config_render::node_bypass_rule(link).is_none()
+    {
         warnings.push(WARN_NODE_BYPASS_UNAVAILABLE);
     }
 
@@ -92,13 +94,19 @@ pub fn link_compatibility_warnings(link: &str) -> Vec<&'static str> {
 /// Best-effort host:port (or host) extraction from a URL-ish share link.
 pub fn detect_address(link: &str) -> Option<String> {
     let link = link.trim();
-    let rest = link.split_once("://")?.1;
+    let (scheme, rest) = link.split_once("://")?;
     if rest.is_empty() {
         return None;
     }
 
-    // Drop query/fragment; authority is before first path segment.
     let before_q = rest.split(['?', '#']).next().unwrap_or(rest);
+    if is_shadowsocks(scheme) && !before_q.contains('@') {
+        return decode_shadowsocks_address(before_q).or_else(|| {
+            before_q
+                .strip_suffix('/')
+                .and_then(decode_shadowsocks_address)
+        });
+    }
     let authority = before_q.split('/').next().unwrap_or(before_q);
     if authority.is_empty() {
         return None;
@@ -113,6 +121,26 @@ pub fn detect_address(link: &str) -> Option<String> {
         return None;
     }
     Some(hostport.to_string())
+}
+
+fn is_shadowsocks(scheme: &str) -> bool {
+    scheme.eq_ignore_ascii_case("ss") || scheme.eq_ignore_ascii_case("shadowsocks")
+}
+
+fn decode_shadowsocks_address(payload: &str) -> Option<String> {
+    use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+    use base64::Engine;
+    let payload = percent_encoding::percent_decode_str(payload)
+        .decode_utf8()
+        .ok()?;
+    let decoded = [STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD]
+        .iter()
+        .find_map(|engine| engine.decode(payload.as_bytes()).ok())?;
+    let decoded = std::str::from_utf8(&decoded).ok()?;
+    let (credentials, address) = decoded.rsplit_once('@')?;
+    let (method, _) = credentials.split_once(':')?;
+    let (host, port) = address.rsplit_once(':')?;
+    (!method.is_empty() && !host.is_empty() && !port.is_empty()).then(|| address.to_string())
 }
 
 /// Extract per-link tag from the URL fragment (`#...`), URL-decoded.
@@ -214,10 +242,14 @@ mod tests {
             detect_address("vless://1.2.3.4:443").as_deref(),
             Some("1.2.3.4:443")
         );
-        assert_eq!(
-            detect_address("ss://onlybase64").as_deref(),
-            Some("onlybase64")
-        );
+        assert_eq!(detect_address("ss://onlybase64"), None);
+        for link in [
+            "ss://YWVzLTI1Ni1nY206cGFzc0AxLjIuMy40OjgzODg=",
+            "ss://YWVzLTI1Ni1nY206cGFzc0AxLjIuMy40OjgzODg#test",
+            "ss://YWVzLTI1Ni1nY206cGFzcw@1.2.3.4:8388/?plugin=test",
+        ] {
+            assert_eq!(detect_address(link).as_deref(), Some("1.2.3.4:8388"));
+        }
         assert_eq!(detect_address("nope"), None);
     }
 

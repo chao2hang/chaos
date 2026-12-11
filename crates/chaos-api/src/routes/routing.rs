@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::auth::AuthUser;
 use crate::error::ApiError;
+use crate::locale::RequestLocale;
+use crate::routes::runtime::load_published_graph;
 use crate::state::AppState;
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -35,20 +37,10 @@ pub fn routing_router() -> Router<AppState> {
 async fn get_routing(
     _user: AuthUser,
     State(state): State<AppState>,
+    RequestLocale(locale): RequestLocale,
 ) -> Result<Json<RoutingDocument>, ApiError> {
-    if let Some(raw) =
-        chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_PLAN).await?
-    {
-        let plan: chaos_store::PublishedOrchestrationPlan = serde_json::from_str(&raw)
-            .map_err(|error| ApiError::internal_logged(chaos_i18n::Locale::En, error))?;
-        let document: chaos_core::orchestration::OrchestrationDocument =
-            serde_json::from_str(&plan.document)
-                .map_err(|error| ApiError::internal_logged(chaos_i18n::Locale::En, error))?;
-        let document = chaos_core::orchestration::migrate_orchestration_document(document);
-        let compiled = document.compile().map_err(|report| {
-            tracing::error!(issues = ?report.issues, "published routing graph is invalid");
-            ApiError::internal(chaos_i18n::Locale::En)
-        })?;
+    if let Some(published) = load_published_graph(&state, locale).await? {
+        let compiled = published.compiled;
         return Ok(Json(RoutingDocument {
             rules: compiled
                 .conditions

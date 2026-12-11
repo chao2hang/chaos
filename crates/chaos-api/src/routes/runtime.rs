@@ -13,7 +13,7 @@ use chaos_core::config_render::{
     render_dae_config_with_network, ConfigPlane, DnsRuleForConfig, DnsUpstreamForConfig,
     GroupForConfig, GroupMemberForConfig, NodeForConfig, RoutingRuleForConfig,
 };
-use chaos_core::orchestration::{migrate_orchestration_document, OrchestrationDocument};
+use chaos_core::orchestration::{CompiledRouting, OrchestrationDocument};
 use chaos_dae::{dae_bin_ok, resolve_dae_bin, DaeManager, ReloadOutcome};
 use chaos_i18n::Locale;
 use futures_util::stream::Stream;
@@ -961,44 +961,26 @@ async fn load_published_or_legacy_routing(
     state: &AppState,
     locale: Locale,
 ) -> Result<(Vec<GroupForConfig>, Vec<RoutingRuleForConfig>, String), ApiError> {
-    let marker = chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_V2_INITIALIZED)
-        .await?
-        .as_deref()
-        == Some("true");
-    let plan = if let Some(raw) =
-        chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_PLAN).await?
-    {
-        serde_json::from_str::<chaos_store::PublishedOrchestrationPlan>(&raw).map_err(|error| {
-            ApiError::internal_logged(locale, format!("invalid published plan: {error}"))
-        })?
-    } else if marker {
-        // One-time recovery for V2 databases written before META_PLAN existed.
-        let raw = chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_FLOW)
-            .await?
-            .ok_or_else(|| {
-                ApiError::coded(
-                    axum::http::StatusCode::CONFLICT,
-                    "orchestration_not_published",
-                    locale,
-                )
-            })?;
-        recover_legacy_v2_plan(state, &raw, locale).await?
-    } else {
+    let Some(published) = load_published_graph(state, locale).await? else {
         return load_legacy_config_plane(state).await;
     };
-
-    let document = read_published_document(&plan.document, locale)?;
-    let compiled = document.compile().map_err(|report| {
-        tracing::error!(issues = ?report.issues, "published orchestration no longer compiles");
-        ApiError::bad_request("orchestration_invalid", locale)
-    })?;
+    let PublishedGraph {
+        raw,
+        document,
+        compiled,
+        groups,
+    } = published;
+    let published_groups = match groups {
+        Some(groups) => groups,
+        None => recover_legacy_v2_plan(state, raw, &document, &compiled, locale).await?,
+    };
     let node_ids: std::collections::HashSet<String> = chaos_store::list_nodes(&state.pool)
         .await?
         .into_iter()
         .map(|node| node.id)
         .collect();
-    let mut groups = Vec::with_capacity(plan.groups.len());
-    for group in plan.groups {
+    let mut groups = Vec::with_capacity(published_groups.len());
+    for group in published_groups {
         if group.members.is_empty() || group.members.iter().any(|(id, _)| !node_ids.contains(id)) {
             return Err(ApiError::coded(
                 axum::http::StatusCode::CONFLICT,
@@ -1032,37 +1014,61 @@ async fn load_published_or_legacy_routing(
     Ok((groups, rules, compiled.fallback))
 }
 
-/// Parse the published graph, refusing anything this build would have to
-/// reinterpret.
-///
-/// `migrate_orchestration_document` upgrades older versions, but it *also*
-/// rewrites a newer version down to the current one — unknown node kinds are
-/// dropped by serde, the remaining graph is stamped as current, and the next
-/// Apply pushes that lossy translation onto the data plane. After a downgrade
-/// (or a restore of a backup from a newer release) the honest answer is a
-/// conflict that names the situation, not a silently degraded proxy config.
-fn read_published_document(raw: &str, locale: Locale) -> Result<OrchestrationDocument, ApiError> {
-    let document: OrchestrationDocument = serde_json::from_str(raw).map_err(|error| {
-        tracing::error!(error = %error, "invalid published graph");
-        ApiError::coded(
-            axum::http::StatusCode::CONFLICT,
-            "orchestration_document_unreadable",
-            locale,
-        )
+pub(crate) struct PublishedGraph {
+    raw: String,
+    pub(crate) document: OrchestrationDocument,
+    pub(crate) compiled: CompiledRouting,
+    groups: Option<Vec<chaos_store::PublishedGroup>>,
+}
+
+/// Shared by Apply and read models. Only Apply may reconstruct and persist a
+/// missing expanded plan for databases published before that plan was stored.
+pub(crate) async fn load_published_graph(
+    state: &AppState,
+    locale: Locale,
+) -> Result<Option<PublishedGraph>, ApiError> {
+    let (raw, groups) = if let Some(raw) =
+        chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_PLAN).await?
+    {
+        let plan: chaos_store::PublishedOrchestrationPlan =
+            serde_json::from_str(&raw).map_err(|error| {
+                tracing::error!(%error, "invalid published orchestration plan");
+                ApiError::conflict("orchestration_document_unreadable", locale)
+            })?;
+        (plan.document, Some(plan.groups))
+    } else if chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_V2_INITIALIZED)
+        .await?
+        .as_deref()
+        == Some("true")
+    {
+        let raw = chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_FLOW)
+            .await?
+            .ok_or_else(|| ApiError::conflict("orchestration_not_published", locale))?;
+        (raw, None)
+    } else {
+        // Older profile activation could populate FLOW without publishing.
+        // Only an initialized config plane can recover a pre-plan publication.
+        return Ok(None);
+    };
+    let (document, compiled) = compile_published_document(&raw, locale)?;
+    Ok(Some(PublishedGraph {
+        raw,
+        document,
+        compiled,
+        groups,
+    }))
+}
+
+pub(crate) fn compile_published_document(
+    raw: &str,
+    locale: Locale,
+) -> Result<(OrchestrationDocument, CompiledRouting), ApiError> {
+    let document = super::orchestration::read_persisted_document(raw, "published", locale)?;
+    let compiled = document.compile().map_err(|report| {
+        tracing::error!(issues = ?report.issues, "published orchestration no longer compiles");
+        ApiError::conflict("orchestration_invalid", locale)
     })?;
-    if document.version > chaos_core::orchestration::ORCHESTRATION_VERSION {
-        tracing::error!(
-            version = document.version,
-            supported = chaos_core::orchestration::ORCHESTRATION_VERSION,
-            "published graph is newer than this build; refusing to render a lossy translation"
-        );
-        return Err(ApiError::coded(
-            axum::http::StatusCode::CONFLICT,
-            "unsupported_version",
-            locale,
-        ));
-    }
-    Ok(migrate_orchestration_document(document))
+    Ok((document, compiled))
 }
 
 async fn load_legacy_config_plane(
@@ -1107,13 +1113,11 @@ async fn load_legacy_config_plane(
 
 async fn recover_legacy_v2_plan(
     state: &AppState,
-    raw_document: &str,
+    raw_document: String,
+    document: &OrchestrationDocument,
+    compiled: &CompiledRouting,
     locale: Locale,
-) -> Result<chaos_store::PublishedOrchestrationPlan, ApiError> {
-    let document = read_published_document(raw_document, locale)?;
-    let compiled = document
-        .compile()
-        .map_err(|_| ApiError::bad_request("orchestration_invalid", locale))?;
+) -> Result<Vec<chaos_store::PublishedGroup>, ApiError> {
     let groups = chaos_store::list_groups(&state.pool).await?;
     let members = chaos_store::list_all_group_members(&state.pool).await?;
     let mut members_by_group: std::collections::HashMap<String, Vec<(String, i64)>> =
@@ -1169,7 +1173,7 @@ async fn recover_legacy_v2_plan(
         let _ = group;
     }
     let plan = chaos_store::PublishedOrchestrationPlan {
-        document: raw_document.to_string(),
+        document: raw_document,
         groups: published_groups,
         routing: compiled
             .conditions
@@ -1188,7 +1192,7 @@ async fn recover_legacy_v2_plan(
         &serialized,
     )
     .await?;
-    Ok(plan)
+    Ok(plan.groups)
 }
 
 /// Hot-reload the running dae process without re-rendering config.
@@ -2019,7 +2023,10 @@ mod tests {
         let state = AppState::new(pool, "test-secret-key-for-jwt-hs256".to_string());
         let app = axum::Router::new()
             .nest("/api/v1/auth", auth_router())
-            .nest("/api/v1", runtime_router())
+            .nest(
+                "/api/v1",
+                runtime_router().merge(crate::routes::routing::routing_router()),
+            )
             .with_state(state.clone());
         (app, state)
     }
@@ -2199,22 +2206,30 @@ mod tests {
         assert_eq!(fallback, "direct");
     }
 
-    /// A published graph written by a newer release must not be "migrated down"
-    /// by this build. `migrate_orchestration_document` would drop the node kinds
-    /// it does not know and stamp the rest as current — Apply would then push a
-    /// silently degraded routing table onto the data plane after a rollback.
     #[tokio::test]
-    async fn apply_plane_refuses_a_published_graph_from_a_newer_release() {
-        let state = state().await;
+    async fn apply_and_routing_share_published_graph_validation() {
+        let (app, state) = test_app().await;
+        let token = issue_token("u1", "admin", &state.jwt_secret).unwrap();
+        let mut direct = OrchestrationDocument::default();
+        direct
+            .nodes
+            .retain(|node| node.kind != chaos_core::orchestration::FlowNodeKind::NodeGroup);
+        let complete = serde_json::to_string(&direct).unwrap();
+        direct.edges.clear();
+        let incomplete = serde_json::to_string(&direct).unwrap();
         for (document, expected) in [
-            (
-                r#"{"version":6,"nodes":[{"id":"start","type":"start","position":{"x":0,"y":0}}],"edges":[]}"#,
-                "unsupported_version",
-            ),
+            (r#"{"version":99}"#, Some("unsupported_version")),
             (
                 r#"{"version":5,"nodes":[{"id":"x","type":"teleport_rule","position":{"x":0,"y":0}}],"edges":[]}"#,
-                "orchestration_document_unreadable",
+                Some("orchestration_document_unreadable"),
             ),
+            ("{}", Some("orchestration_document_unreadable")),
+            (
+                r#"{"version":2,"nodes":[],"edges":[]}"#,
+                Some("orchestration_document_unreadable"),
+            ),
+            (&incomplete, Some("orchestration_invalid")),
+            (&complete, None),
         ] {
             let plan = chaos_store::PublishedOrchestrationPlan {
                 document: document.to_string(),
@@ -2224,13 +2239,67 @@ mod tests {
             chaos_store::publish_orchestration_v2(&state.pool, &plan)
                 .await
                 .unwrap();
-
-            let error = load_published_or_legacy_routing(&state, Locale::En)
-                .await
-                .expect_err("a newer published graph must not be rendered by an older build");
-            assert_eq!(error.status, StatusCode::CONFLICT, "document: {document}");
-            assert_eq!(error.code, expected, "document: {document}");
+            // Exercise both the plan path and the pre-plan V2 recovery path.
+            for has_plan in [true, false] {
+                if !has_plan {
+                    chaos_store::delete_meta(&state.pool, chaos_store::META_ORCHESTRATION_PLAN)
+                        .await
+                        .unwrap();
+                }
+                let res = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri("/api/v1/routing")
+                            .header("authorization", format!("Bearer {token}"))
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = res.status();
+                let body = json_body(res).await;
+                if !has_plan {
+                    assert!(
+                        chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_PLAN)
+                            .await
+                            .unwrap()
+                            .is_none(),
+                        "GET must not write a plan"
+                    );
+                }
+                let runtime = load_published_or_legacy_routing(&state, Locale::En).await;
+                if let Some(code) = expected {
+                    assert_eq!(status, StatusCode::CONFLICT, "document: {document}: {body}");
+                    assert_eq!(body["error"]["code"], code);
+                    let error = runtime.unwrap_err();
+                    assert_eq!(error.status, status);
+                    assert_eq!(error.code, code);
+                } else {
+                    assert_eq!(status, StatusCode::OK);
+                    assert_eq!(body["fallback"], "direct");
+                    assert_eq!(body["rules"], serde_json::json!([]));
+                    let (groups, rules, fallback) = runtime.unwrap();
+                    assert!(groups.is_empty() && rules.is_empty());
+                    assert_eq!(fallback, "direct");
+                }
+            }
         }
+    }
+
+    #[tokio::test]
+    async fn apply_plane_does_not_promote_an_unmarked_flow_to_a_publication() {
+        let state = state().await;
+        // Old profile activation wrote to this key even on installations still
+        // using legacy routing. It must not silently become the applied graph.
+        chaos_store::set_meta(&state.pool, chaos_store::META_ORCHESTRATION_FLOW, "{}")
+            .await
+            .unwrap();
+        let (_, rules, fallback) = load_published_or_legacy_routing(&state, Locale::En)
+            .await
+            .unwrap();
+        assert!(!rules.is_empty());
+        assert_eq!(fallback, "proxy");
     }
 
     #[tokio::test]

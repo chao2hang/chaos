@@ -968,58 +968,58 @@ impl Default for OrchestrationDocument {
     }
 }
 
-/// Ensure start/end/direct anchors and start→rule / end→terminal edges for v3 documents.
+/// Upgrade the topology of pre-V3 graphs; V3 and later already require these
+/// anchors and edges. Missing topology in those versions must fail validation,
+/// not be interpreted as an instruction to send traffic direct.
 ///
 /// V4 → V5 needs no rewrite: the legacy `matcher` object is accepted directly by
 /// the deserializer and becomes a one-element `matchers` list with `any`.
 pub fn migrate_orchestration_document(
     mut document: OrchestrationDocument,
 ) -> OrchestrationDocument {
-    // If already v3 and has start+end, still ensure invariants (idempotent).
-    if !document.nodes.iter().any(|n| n.kind == FlowNodeKind::Start) {
-        document.nodes.push(start_node());
+    if document.version >= ORCHESTRATION_VERSION || document.nodes.is_empty() {
+        return document;
     }
-    if !document.nodes.iter().any(|n| n.kind == FlowNodeKind::End) {
-        document.nodes.push(end_node());
-    }
-    if !document
-        .nodes
-        .iter()
-        .any(|n| n.kind == FlowNodeKind::Builtin && n.data.builtin == Some(BuiltinKind::Direct))
-    {
-        document.nodes.push(direct_builtin());
-    }
-    // Ensure start → each rule
-    let rule_ids: Vec<String> = document
-        .nodes
-        .iter()
-        .filter(|n| n.kind == FlowNodeKind::Rule)
-        .map(|n| n.id.clone())
-        .collect();
-    for rule_id in rule_ids {
-        let has = document
-            .edges
-            .iter()
-            .any(|e| e.source == "start" && e.target == rule_id);
-        if !has {
-            document.edges.push(FlowEdge::new(
-                &format!("start-{rule_id}"),
-                "start",
-                &rule_id,
-            ));
+    if document.version < 3 {
+        if !document.nodes.iter().any(|n| n.kind == FlowNodeKind::Start) {
+            document.nodes.push(start_node());
         }
-    }
-    // Ensure end has exactly one outbound to terminal; default direct if missing
-    let end_outs: Vec<_> = document
-        .edges
-        .iter()
-        .filter(|e| e.source == "end")
-        .cloned()
-        .collect();
-    if end_outs.is_empty() {
-        document
-            .edges
-            .push(FlowEdge::new("end-direct", "end", "direct"));
+        if !document.nodes.iter().any(|n| n.kind == FlowNodeKind::End) {
+            document.nodes.push(end_node());
+        }
+        // Even V2 required a direct builtin. It just used that builtin as
+        // the implicit fallback instead of storing an end edge.
+        let direct_id = document
+            .nodes
+            .iter()
+            .find(|n| {
+                n.kind == FlowNodeKind::Builtin && n.data.builtin == Some(BuiltinKind::Direct)
+            })
+            .map(|node| node.id.clone());
+        for rule in document
+            .nodes
+            .iter()
+            .filter(|n| n.kind == FlowNodeKind::Rule)
+        {
+            if !document
+                .edges
+                .iter()
+                .any(|e| e.source == "start" && e.target == rule.id)
+            {
+                document.edges.push(FlowEdge::new(
+                    &format!("start-{}", rule.id),
+                    "start",
+                    &rule.id,
+                ));
+            }
+        }
+        if let Some(direct_id) = direct_id {
+            if !document.edges.iter().any(|e| e.source == "end") {
+                document
+                    .edges
+                    .push(FlowEdge::new("end-direct", "end", &direct_id));
+            }
+        }
     }
 
     // V3 → V4: remove chain nodes and rewrite rule targets.
@@ -2089,6 +2089,26 @@ mod tests {
             group.data.runtime_group_id.as_deref(),
             Some("72c87785-cebe-4fb1-a297-229764f6d46b")
         );
+    }
+
+    #[test]
+    fn migration_does_not_repair_missing_current_topology() {
+        let mut document = OrchestrationDocument {
+            nodes: vec![start_node(), end_node(), direct_builtin()],
+            edges: Vec::new(),
+            ..OrchestrationDocument::default()
+        };
+        for version in [3, 4, ORCHESTRATION_VERSION] {
+            document.version = version;
+            let migrated = migrate_orchestration_document(document.clone());
+            assert!(migrated.edges.is_empty());
+            assert!(migrated
+                .compile()
+                .unwrap_err()
+                .issues
+                .iter()
+                .any(|issue| issue.code == "end_target_required"));
+        }
     }
 
     #[test]

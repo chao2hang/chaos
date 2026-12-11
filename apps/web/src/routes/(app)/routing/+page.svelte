@@ -259,6 +259,7 @@ function requestRemoveRule(id: string) {
 	}
 
 	async function saveDraft() {
+		if (loadError || !loaded || busy) return;
 		busy = true;
 		try {
 			const saved = await putOrchestration(currentDocument());

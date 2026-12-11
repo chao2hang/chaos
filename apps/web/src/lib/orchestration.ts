@@ -1,4 +1,4 @@
-import { MarkerType, type Connection } from '@xyflow/svelte';
+import type { Connection, EdgeMarker } from '@xyflow/svelte';
 import type {
 	GroupDto,
 	NodeDto,
@@ -20,7 +20,7 @@ import type {
 } from '$lib/api';
 
 // Omit marker color so xyflow falls through to defaultMarkerColor / --xy-edge-stroke.
-const EDGE_MARKER = { type: MarkerType.ArrowClosed, width: 18, height: 18 };
+const EDGE_MARKER: EdgeMarker = { type: 'arrowclosed', width: 18, height: 18 };
 const DEFAULT_VIEWPORT = { x: 0, y: 0, zoom: 0.85 };
 const DEFAULT_GROUP_POLICY = 'min_moving_avg';
 const GROUP_POLICIES = new Set(['min_moving_avg', 'min_avg10', 'min', 'random', 'fixed']);
@@ -188,18 +188,20 @@ export function migrateDocument(document: OrchestrationDocument): OrchestrationD
 
 	nodes = nodes.map(normalizeRuleNode);
 
-	if (!nodes.some((node) => node.type === 'start')) nodes.push(createStartNode());
-	if (!nodes.some((node) => node.type === 'end')) nodes.push(createEndNode());
-	if (!nodes.some((node) => node.type === 'builtin' && node.data.builtin === 'direct')) {
-		nodes.push(createDirectBuiltin({ x: 520, y: 280 }));
-	}
-	for (const rule of nodes.filter((node) => node.type === 'rule')) {
-		if (!edges.some((edge) => edge.source === 'start' && edge.target === rule.id)) {
-			edges.push({ id: `start-${rule.id}`, source: 'start', target: rule.id });
+	// Only pre-V3 graphs lacked topology. For current drafts a missing
+	// fallback or edge must remain missing until the operator fixes it.
+	if (document.version < 3 && nodes.length > 0) {
+		if (!nodes.some((node) => node.type === 'start')) nodes.push(createStartNode());
+		if (!nodes.some((node) => node.type === 'end')) nodes.push(createEndNode());
+		const direct = nodes.find((node) => node.type === 'builtin' && node.data.builtin === 'direct');
+		for (const rule of nodes.filter((node) => node.type === 'rule')) {
+			if (!edges.some((edge) => edge.source === 'start' && edge.target === rule.id)) {
+				edges.push({ id: `start-${rule.id}`, source: 'start', target: rule.id });
+			}
 		}
-	}
-	if (!edges.some((edge) => edge.source === 'end')) {
-		edges.push({ id: 'end-direct', source: 'end', target: 'direct' });
+		if (direct && !edges.some((edge) => edge.source === 'end')) {
+			edges.push({ id: 'end-direct', source: 'end', target: direct.id });
+		}
 	}
 	return sanitizeDocument(nodes, edges, document.viewport);
 }
@@ -221,7 +223,8 @@ function normalizeRuleNode(node: OrchestrationNodeDto): OrchestrationNodeDto {
 		)
 		.map((matcher) => ({
 			kind: matcher.kind,
-			pattern: typeof matcher.pattern === 'string' ? matcher.pattern : ''
+			pattern: typeof matcher.pattern === 'string' ? matcher.pattern : '',
+			...(matcher.invert === true ? { invert: true } : {})
 		}));
 	return {
 		...node,
@@ -277,7 +280,8 @@ function sanitizeNode(node: OrchestrationNodeDto): OrchestrationNodeDto {
 				data: {
 					matchers: (node.data.matchers ?? []).map((matcher) => ({
 						kind: matcher.kind,
-						pattern: normalizeMatcherPattern(matcher.kind, matcher.pattern)
+						pattern: normalizeMatcherPattern(matcher.kind, matcher.pattern),
+						...(matcher.invert === true ? { invert: true } : {})
 					})),
 					combinator: node.data.combinator === 'all' ? 'all' : 'any',
 					...(validPriority(node.data.priority) ? { priority: Math.floor(node.data.priority!) } : {})

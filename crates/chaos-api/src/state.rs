@@ -1,10 +1,13 @@
 //! Shared application state.
 
 use sqlx::SqlitePool;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::sync::{Arc, Weak};
+use tokio::sync::{Mutex, OwnedMutexGuard};
+
+type SubscriptionRefreshLocks = Mutex<HashMap<String, Weak<Mutex<()>>>>;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -19,6 +22,7 @@ pub struct AppState {
     pub runtime_lock: Arc<Mutex<()>>,
     /// Serialize self-update operations.
     pub update_lock: Arc<Mutex<()>>,
+    subscription_refreshes: Arc<SubscriptionRefreshLocks>,
     /// Set when `POST /backups/restore` replaced the database file underneath the
     /// live pool. Every read then still answers from the previous database inode,
     /// so rendering `config.dae` from it would push the pre-restore graph onto the
@@ -34,8 +38,24 @@ impl AppState {
             prober_bin: resolve_prober_bin(std::env::current_exe().ok()),
             runtime_lock: Arc::new(Mutex::new(())),
             update_lock: Arc::new(Mutex::new(())),
+            subscription_refreshes: Arc::default(),
             db_replaced: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub(crate) async fn lock_subscription_refresh(&self, id: &str) -> OwnedMutexGuard<()> {
+        let lock = {
+            let mut active = self.subscription_refreshes.lock().await;
+            active.retain(|_, lock| lock.strong_count() > 0);
+            if let Some(lock) = active.get(id).and_then(Weak::upgrade) {
+                lock
+            } else {
+                let lock = Arc::new(Mutex::new(()));
+                active.insert(id.to_string(), Arc::downgrade(&lock));
+                lock
+            }
+        };
+        lock.lock_owned().await
     }
 
     /// Record that the database file was swapped by a restore.

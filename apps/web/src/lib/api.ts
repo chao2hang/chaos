@@ -392,6 +392,7 @@ export type OrchestrationRuleMatcherKind =
 export type OrchestrationRuleMatcher = {
 	kind: OrchestrationRuleMatcherKind;
 	pattern: string;
+	invert?: boolean;
 };
 
 /** `any` = OR (one condition must match), `all` = AND (every condition must match). */
@@ -406,7 +407,7 @@ export type OrchestrationRuleData = {
 };
 
 /** A trace step may expose a compound rule's conditions individually. */
-export type OrchestrationRouteMatcherInfo = OrchestrationRuleMatcher & { invert?: boolean };
+export type OrchestrationRouteMatcherInfo = OrchestrationRuleMatcher;
 
 export type OrchestrationNodeGroupData = {
 	name: string;
