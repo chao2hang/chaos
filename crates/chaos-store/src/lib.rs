@@ -61,12 +61,23 @@ use std::str::FromStr;
 /// Connect to SQLite using `database_url` (e.g. `sqlite:./data/chaos.db?mode=rwc`
 /// or `sqlite::memory:`). Creates the parent directory for file-backed URLs.
 pub async fn connect(database_url: &str) -> Result<SqlitePool> {
-    ensure_parent_dir(database_url)?;
-
     let options = SqliteConnectOptions::from_str(database_url)
         .with_context(|| format!("invalid database URL: {database_url}"))?
         .create_if_missing(true)
         .foreign_keys(true);
+    let in_memory = database_url.split_once('?').is_some_and(|(_, query)| {
+        form_urlencoded::parse(query.as_bytes())
+            .any(|(key, value)| key == "mode" && value == "memory")
+    });
+    if let Some(parent) = options
+        .get_filename()
+        .parent()
+        .filter(|p| !in_memory && !p.as_os_str().is_empty())
+    {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!("failed to create database directory: {}", parent.display())
+        })?;
+    }
 
     let pool = SqlitePoolOptions::new()
         .max_connections(5)
@@ -74,8 +85,8 @@ pub async fn connect(database_url: &str) -> Result<SqlitePool> {
         .await
         .with_context(|| format!("failed to connect to database: {database_url}"))?;
 
-    if let Some(path) = sqlite_file_path(database_url) {
-        secure_database_paths(path)?;
+    if let Some(path) = database_file(&pool).await? {
+        secure_database_paths(&path)?;
     }
 
     Ok(pool)
@@ -204,48 +215,19 @@ pub const CORE_TABLES: &[&str] = &[
     "group_members",
 ];
 
-/// For file URLs like `sqlite:./data/chaos.db` or `sqlite:./data/chaos.db?mode=rwc`,
-/// ensure the parent directory exists. No-op for memory or pure filename paths.
-fn ensure_parent_dir(database_url: &str) -> Result<()> {
-    let Some(path) = sqlite_file_path(database_url) else {
-        return Ok(());
-    };
-
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("failed to create database directory: {}", parent.display())
-            })?;
-        }
-    }
-
-    Ok(())
-}
-
-fn sqlite_file_path(database_url: &str) -> Option<&Path> {
-    let rest = database_url.strip_prefix("sqlite:")?;
-    if rest == ":memory:" || rest.starts_with(":memory:") {
-        return None;
-    }
-    // Drop query string: `./data/chaos.db?mode=rwc`
-    let path_part = rest.split('?').next().unwrap_or(rest);
-    if path_part.is_empty() {
-        return None;
-    }
-    Some(Path::new(path_part))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
     async fn database_file_uses_sqlite_main_filename_not_the_url() {
-        let relative = PathBuf::from(format!("target/chaos-db-path-{}", std::process::id()));
-        std::fs::create_dir_all(&relative).unwrap();
-        let db = relative.join("a b?#.db");
+        use std::os::unix::fs::PermissionsExt;
+
+        let relative = PathBuf::from(format!("target/chaos-db-path-{}", uuid::Uuid::new_v4()));
+        let dir = relative.join("data space");
+        let db = dir.join("a b?#.db");
         let pool = connect(&format!(
-            "sqlite://{}/a%20b%3F%23.db?mode=rwc",
+            "sqlite://{}/data%20space/a%20b%3F%23.db?mode=rwc",
             relative.display()
         ))
         .await
@@ -254,16 +236,22 @@ mod tests {
             database_file(&pool).await.unwrap(),
             Some(db.canonicalize().unwrap())
         );
+        assert_eq!(db.metadata().unwrap().permissions().mode() & 0o777, 0o600);
         // A missing file after opening is an error, not an in-memory database.
-        std::fs::rename(&db, relative.join("moved.db")).unwrap();
+        std::fs::rename(&db, dir.join("moved.db")).unwrap();
         assert!(database_file(&pool).await.is_err());
         pool.close().await;
-        std::fs::remove_dir_all(relative).unwrap();
+        std::fs::remove_dir_all(&relative).unwrap();
 
-        for url in ["sqlite::memory:", "sqlite://named?mode=memory&cache=shared"] {
+        let named_memory = format!(
+            "sqlite://{}/named?mode=m%65mory&cache=shared",
+            relative.display()
+        );
+        for url in ["sqlite::memory:", named_memory.as_str()] {
             let pool = connect(url).await.unwrap();
             assert_eq!(database_file(&pool).await.unwrap(), None);
         }
+        assert!(!relative.exists());
     }
 
     #[tokio::test]
