@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::auth::{AdminUser, AuthUser};
 use crate::error::ApiError;
 use crate::locale::RequestLocale;
-use crate::routes::orchestration::{check_document_limits, normalize_document};
+use crate::routes::orchestration::{check_document_limits, normalize_document, DocumentPayload};
 use crate::state::AppState;
 
 #[derive(Debug, Serialize)]
@@ -91,8 +91,11 @@ fn parse_profile_document(
 ) -> Result<chaos_core::orchestration::OrchestrationDocument, ApiError> {
     let value: serde_json::Value =
         serde_json::from_str(raw).map_err(|_| ApiError::bad_request("invalid_document", locale))?;
-    let document: chaos_core::orchestration::OrchestrationDocument = serde_json::from_value(value)
-        .map_err(|_| ApiError::bad_request("invalid_document", locale))?;
+    // Go through the same envelope parser the publish path uses: a profile whose
+    // document is `{"nodes":[]}` used to be accepted, normalized to the
+    // start/end/direct skeleton, and then written over the operator's draft on
+    // activation. Parsing it directly also skipped the newer-version guard.
+    let document = DocumentPayload::new(value).into_document(locale)?;
     let document = normalize_document(document);
     check_document_limits(&document, locale)?;
     Ok(document)

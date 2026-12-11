@@ -879,5 +879,8 @@
   "common.removeOption": "移除 {label}",
   "common.select": "选择",
   "common.searchPlaceholder": "搜索…",
-  "common.selectPlaceholder": "选择…"
+  "common.selectPlaceholder": "选择…",
+  "error.invalid_probe": "simulate 的 probe 必须是包含 domain/dest_ip/geoip/geosite/protocol/dest_port 的对象",
+  "error.document_too_large": "编排文档超出大小限制（500 节点、1500 连线、10000 来源、128 字符 id、4096 字符匹配式）",
+  "error.unsupported_version": "编排文档声明的版本高于本服务支持的版本"
 }

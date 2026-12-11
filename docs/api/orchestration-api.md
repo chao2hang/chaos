@@ -21,12 +21,38 @@ An administrator creates a key with `POST /api/v1/auth/api-keys`. The complete s
 
    The `document` value must carry the graph. `{}` — bare or wrapped, e.g.
    `{"document":{}}` — is rejected with `400 empty_document` on all four
-   endpoints: an empty body normalizes into the start/end/direct skeleton, and
-   publishing that would silently route everything direct.
+   endpoints, and so is a graph key that is present but empty
+   (`{"nodes":[]}`, `{"edges":[]}`, `{"document":{"nodes":[]}}`): an empty body
+   normalizes into the start/end/direct skeleton, and publishing that would
+   silently route everything direct.
+
+   `probe` must be an object; anything else is `400 invalid_probe`. Sending it
+   alongside a bare graph (`{"nodes":[…],"probe":{…}}`) is supported and behaves
+   identically to the wrapped form. `allow_degraded_groups` likewise works in the
+   bare shape on `plan`.
+
+   Documents older than the server's schema are migrated up. A document that
+   declares a **newer** `version` is rejected with `400 unsupported_version`
+   instead of being migrated down and judged by older rules.
 5. Save a draft with `PUT /api/v1/orchestration` (administrator only).
 6. Publish only after inspecting the plan. Publishing also applies the runtime and rolls back on failed dataplane verification.
 
 `plan` expands node, subscription and nested-group sources and reports member health, redundancy, dead-only groups, and the effective fallback. A group with zero known healthy members is rejected during publish. A group with one healthy member is publishable but reported as degraded.
+
+## Limits
+
+| limit | value | error |
+| --- | --- | --- |
+| nodes | 500 | `413 document_too_large` |
+| edges | 1500 | `413 document_too_large` |
+| sources + hops | 10000 | `413 document_too_large` |
+| id length | 128 | `413 document_too_large` |
+| matcher pattern | 4096 | `413 document_too_large` |
+| matchers per rule | 16 | `413 document_too_large` |
+
+A malformed JSON body is rejected by the transport with `400` and a `text/plain`
+body; every body that parses gets the JSON `{"error":{"code","message"}}`
+envelope.
 
 ## API key administration
 

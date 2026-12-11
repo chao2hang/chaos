@@ -176,38 +176,30 @@ async fn capabilities(
     }))
 }
 
-#[derive(Debug)]
-struct SimulateRequest {
-    document: OrchestrationDocument,
-    probe: RouteProbe,
-}
+/// Request body for `simulate`: the graph plus an optional probe.
+///
+/// Kept as the raw value so the document goes through the same
+/// [`DocumentPayload`] guard as `validate` / `publish`. Serde-level parsing made
+/// `{ "document": {} }` look like a valid (all-default) document and answered
+/// 200 instead of the documented 400, and it turned a bad `probe` into a
+/// 422 `text/plain` with Rust type names in it.
+#[derive(Debug, Deserialize)]
+#[serde(transparent)]
+struct SimulateRequest(serde_json::Value);
 
-/// Accept both `{ "document": …, "probe": … }` and a bare document (probe then
-/// defaults to empty), matching `validate` / `publish` / `plan`.
-impl<'de> Deserialize<'de> for SimulateRequest {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let value = serde_json::Value::deserialize(deserializer)?;
-        let map = value
-            .as_object()
-            .ok_or_else(|| serde::de::Error::custom("expected a JSON object"))?;
-        let (doc_value, probe_value) = match map.get("document") {
-            Some(inner) => (inner.clone(), map.get("probe").cloned()),
-            None if map.contains_key("nodes") || map.contains_key("edges") => (value.clone(), None),
-            None => {
-                return Err(serde::de::Error::custom(
-                    "expected a document: send either the graph itself or {\"document\": …}",
-                ))
-            }
-        };
-        let document = serde_json::from_value(doc_value).map_err(serde::de::Error::custom)?;
-        let probe = match probe_value {
-            Some(inner) => serde_json::from_value(inner).map_err(serde::de::Error::custom)?,
+impl SimulateRequest {
+    fn into_parts(
+        self,
+        locale: chaos_i18n::Locale,
+    ) -> Result<(OrchestrationDocument, RouteProbe), ApiError> {
+        let value = self.0;
+        let probe = match value.get("probe") {
+            Some(raw) => serde_json::from_value::<RouteProbe>(raw.clone())
+                .map_err(|_| ApiError::bad_request("invalid_probe", locale))?,
             None => RouteProbe::default(),
         };
-        Ok(SimulateRequest { document, probe })
+        let document = DocumentPayload(value).into_document(locale)?;
+        Ok((document, probe))
     }
 }
 
@@ -217,13 +209,14 @@ async fn simulate_document(
     Json(body): Json<SimulateRequest>,
 ) -> Result<Json<RouteSimulation>, ApiError> {
     user.require_scope("orchestration:simulate", locale)?;
-    let document = normalize_document(body.document);
+    let (document, probe) = body.into_parts(locale)?;
+    let document = normalize_document(document);
     check_document_limits(&document, locale)?;
     let compiled = document.compile().map_err(|report| {
         tracing::debug!(issues = ?report.issues, "simulate rejected invalid document");
         ApiError::bad_request("orchestration_invalid", locale)
     })?;
-    Ok(Json(compiled.simulate(&body.probe)))
+    Ok(Json(compiled.simulate(&probe)))
 }
 
 async fn get_orchestration(
@@ -305,10 +298,46 @@ async fn put_orchestration(
 /// surfaces as a 400 instead of destroying the live configuration.
 #[derive(Debug, Deserialize)]
 #[serde(transparent)]
-struct DocumentPayload(serde_json::Value);
+pub(crate) struct DocumentPayload(serde_json::Value);
+
+/// How much graph a body object carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GraphPresence {
+    /// At least one node or edge.
+    Graph,
+    /// The keys exist but every array is empty: `{}`, `{"nodes":[]}`,
+    /// `{"edges":[]}`, `{"document":{"nodes":[]}}` — all of these used to pass a
+    /// key-presence test, normalize into the start/end/direct skeleton, and let
+    /// `publish` replace a working routing table with "everything goes direct"
+    /// (`PUT /orchestration` blanked the draft the same way).
+    Empty,
+    /// A graph key holds something that is not an array — let serde report it as
+    /// `invalid_document` rather than pretending the body is merely empty.
+    Malformed,
+}
+
+fn graph_presence(map: &serde_json::Map<String, serde_json::Value>) -> GraphPresence {
+    let mut presence = GraphPresence::Empty;
+    for key in ["nodes", "edges"] {
+        match map.get(key) {
+            None => {}
+            Some(serde_json::Value::Array(items)) if items.is_empty() => {}
+            Some(serde_json::Value::Array(_)) => return GraphPresence::Graph,
+            Some(_) => presence = GraphPresence::Malformed,
+        }
+    }
+    presence
+}
 
 impl DocumentPayload {
-    fn into_document(self, locale: chaos_i18n::Locale) -> Result<OrchestrationDocument, ApiError> {
+    pub(crate) fn new(value: serde_json::Value) -> Self {
+        Self(value)
+    }
+
+    pub(crate) fn into_document(
+        self,
+        locale: chaos_i18n::Locale,
+    ) -> Result<OrchestrationDocument, ApiError> {
         let value = self.0;
         let map = match value {
             serde_json::Value::Object(ref map) => map,
@@ -330,11 +359,34 @@ impl DocumentPayload {
                 Some(_) => return Err(ApiError::bad_request("empty_document", locale)),
                 None => return Err(ApiError::bad_request("invalid_document", locale)),
             },
-            None if map.contains_key("nodes") || map.contains_key("edges") => value,
-            None => return Err(ApiError::bad_request("empty_document", locale)),
+            // A graph key that is present but empty is the same hazard as a
+            // missing one: `{"nodes":[]}` normalized into the start/end/direct
+            // skeleton and published, and `PUT /orchestration` with it wiped the
+            // operator's draft. Presence alone is not enough.
+            None => value,
         };
-        serde_json::from_value(doc_value)
-            .map_err(|_| ApiError::bad_request("invalid_document", locale))
+        match doc_value
+            .as_object()
+            .map(graph_presence)
+            .unwrap_or(GraphPresence::Malformed)
+        {
+            GraphPresence::Graph => {}
+            GraphPresence::Empty => return Err(ApiError::bad_request("empty_document", locale)),
+            GraphPresence::Malformed => {
+                return Err(ApiError::bad_request("invalid_document", locale))
+            }
+        }
+        let document: OrchestrationDocument = serde_json::from_value(doc_value)
+            .map_err(|_| ApiError::bad_request("invalid_document", locale))?;
+        // `normalize_document` migrates every older version up to the current
+        // one, which is what keeps old drafts and clients working. It also
+        // rewrote a *newer* version down, so a v6 client's document was
+        // validated as v5 and its unknown fields silently dropped. Refuse those
+        // instead: this server cannot know what a future schema means.
+        if document.version > ORCHESTRATION_VERSION {
+            return Err(ApiError::bad_request("unsupported_version", locale));
+        }
+        Ok(document)
     }
 }
 
@@ -349,47 +401,28 @@ async fn validate_document(
     Ok(Json(document.validate()))
 }
 
-#[derive(Debug)]
-struct PlanRequest {
-    document: OrchestrationDocument,
-    /// If true, the caller explicitly accepts groups with only one healthy
-    /// member. This only affects the recommendation, never graph validity.
-    allow_degraded_groups: bool,
-}
+/// Request body for `plan`: the graph plus the optional degraded-group opt-in.
+///
+/// Raw value for the same reason as [`SimulateRequest`]: the document must pass
+/// the shared empty-document guard, and the opt-in has to work in both the bare
+/// and the wrapped shape (`allow_degraded_groups` used to be dropped silently
+/// whenever the caller sent the graph unwrapped).
+#[derive(Debug, Deserialize)]
+#[serde(transparent)]
+struct PlanRequest(serde_json::Value);
 
-/// Accept both `{ "document": …, "allow_degraded_groups": … }` and a bare
-/// document, matching what `validate` / `publish` accept. Guessing the wrong
-/// envelope must not change the outcome.
-impl<'de> Deserialize<'de> for PlanRequest {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let value = serde_json::Value::deserialize(deserializer)?;
-        let map = value
-            .as_object()
-            .ok_or_else(|| serde::de::Error::custom("expected a JSON object"))?;
-        let (doc_value, allow_degraded_groups) = match map.get("document") {
-            Some(inner) => (
-                inner.clone(),
-                map.get("allow_degraded_groups")
-                    .and_then(serde_json::Value::as_bool)
-                    .unwrap_or(false),
-            ),
-            None if map.contains_key("nodes") || map.contains_key("edges") => {
-                (value.clone(), false)
-            }
-            None => {
-                return Err(serde::de::Error::custom(
-                    "expected a document: send either the graph itself or {\"document\": …}",
-                ))
-            }
-        };
-        let document = serde_json::from_value(doc_value).map_err(serde::de::Error::custom)?;
-        Ok(PlanRequest {
-            document,
-            allow_degraded_groups,
-        })
+impl PlanRequest {
+    fn into_parts(
+        self,
+        locale: chaos_i18n::Locale,
+    ) -> Result<(OrchestrationDocument, bool), ApiError> {
+        let value = self.0;
+        let allow_degraded_groups = value
+            .get("allow_degraded_groups")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let document = DocumentPayload(value).into_document(locale)?;
+        Ok((document, allow_degraded_groups))
     }
 }
 
@@ -439,7 +472,8 @@ async fn plan_document(
     Json(body): Json<PlanRequest>,
 ) -> Result<Json<PlanResponse>, ApiError> {
     user.require_scope("orchestration:plan", locale)?;
-    let document = normalize_document(body.document);
+    let (document, allow_degraded_groups) = body.into_parts(locale)?;
+    let document = normalize_document(document);
     check_document_limits(&document, locale)?;
     let validation = document.validate();
     let catalog = SourceCatalog::load(&state).await?;
@@ -459,7 +493,7 @@ async fn plan_document(
         &catalog,
         &node_names,
         &latency,
-        body.allow_degraded_groups,
+        allow_degraded_groups,
     );
     let graph_ok = validation.valid && validation.dae_compatible;
     let has_error = analysis
@@ -512,9 +546,20 @@ fn analyze_document(
     let mut issues = Vec::new();
     let mut groups = Vec::new();
     let mut fallback = "direct".to_string();
+    // Groups that can actually carry traffic: the target of a compiled rule, or
+    // the fallback. `ensure_publish_health` only rejects a dead group in this
+    // set, so an all-dead group nobody routes to must not turn `publishable`
+    // false either — otherwise `plan` says "no" for a graph `publish` accepts.
+    let mut active_outbounds: std::collections::HashSet<String> = std::collections::HashSet::new();
 
     if let Ok(compiled) = document.compile() {
         fallback = compiled.fallback.clone();
+        active_outbounds = compiled
+            .conditions
+            .iter()
+            .map(|route| route.outbound.clone())
+            .collect();
+        active_outbounds.insert(fallback.clone());
         // A fallback that leaves through a proxy group also takes the router's
         // own management traffic (panel, SSH, DNS over TCP) upstream, which
         // cuts the session that publishes the graph. Say so before publishing.
@@ -563,11 +608,27 @@ fn analyze_document(
                         message: "node group expands to no nodes".into(),
                     });
                 } else if healthy == 0 && unknown == 0 {
+                    let active = active_outbounds
+                        .contains(&chaos_core::config_render::dae_identifier(&node.data.name));
                     issues.push(PlanIssue {
-                        severity: "error",
-                        code: "group_all_members_dead",
+                        // An unused group with dead members is worth telling the
+                        // operator about, but it cannot take down traffic, and
+                        // publishing it is not blocked. Keeping it an error made
+                        // `publishable` disagree with what `publish` does.
+                        severity: if active { "error" } else { "warning" },
+                        code: if active {
+                            "group_all_members_dead"
+                        } else {
+                            "group_all_members_dead_unused"
+                        },
                         node_id: Some(node.id.clone()),
-                        message: "all expanded members failed the latest health test".into(),
+                        message: if active {
+                            "all expanded members failed the latest health test".into()
+                        } else {
+                            "all expanded members failed the latest health test, but no rule \
+                             routes to this group"
+                                .into()
+                        },
                     });
                 } else if healthy == 1 && unknown == 0 && !allow_degraded_groups {
                     issues.push(PlanIssue {
@@ -1102,7 +1163,11 @@ pub(crate) fn check_document_limits(
         || document.edges.len() > MAX_FLOW_EDGES
         || source_count > MAX_FLOW_SOURCES
     {
-        return Err(ApiError::bad_request("invalid_request", locale));
+        return Err(ApiError::coded(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "document_too_large",
+            locale,
+        ));
     }
     let oversized_node = document.nodes.iter().any(|node| {
         node.id.len() > 128
@@ -1131,10 +1196,10 @@ pub(crate) fn check_document_limits(
         .iter()
         .any(|edge| edge.id.len() > 128 || edge.source.len() > 128 || edge.target.len() > 128);
     if oversized_node || oversized_edge {
-        return Err(ApiError::new(
+        return Err(ApiError::coded(
             StatusCode::PAYLOAD_TOO_LARGE,
-            "body_too_large",
-            chaos_i18n::error_message(locale, "body_too_large"),
+            "document_too_large",
+            locale,
         ));
     }
     Ok(())
@@ -1644,6 +1709,58 @@ mod tests {
             .any(|issue| issue.severity == "error"));
     }
 
+    /// `publishable` must predict what `publish` does. An all-dead group that
+    /// no rule routes to does not block publishing (`ensure_publish_health`
+    /// skips it), so it must not fail the plan either — the two endpoints used
+    /// to disagree for exactly that graph.
+    #[test]
+    fn unused_dead_group_is_a_warning_not_a_publish_blocker() {
+        let catalog = SourceCatalog {
+            node_ids: ["n1", "n2"].into_iter().map(str::to_string).collect(),
+            ..SourceCatalog::default()
+        };
+        let mut document = group_document(&["n1"]);
+        document.nodes.push(group_node(
+            "unused",
+            "Unused",
+            vec![GroupSource::Node {
+                id: "n2".into(),
+                weight: 1,
+            }],
+        ));
+        // n1 is routed to and healthy; n2 belongs only to the unused group and
+        // is dead.
+        let mut latency = HashMap::from([latency_of("n1")]);
+        latency.insert(
+            "n2".into(),
+            chaos_store::LatencyResult {
+                node_id: "n2".into(),
+                latency_ms: None,
+                alive: 0,
+                tested_at: "2026-12-08T00:00:00Z".into(),
+                message: None,
+            },
+        );
+
+        let analysis = analyze_document(&document, &catalog, &HashMap::new(), &latency, false);
+        assert!(
+            !analysis
+                .issues
+                .iter()
+                .any(|issue| issue.severity == "error"),
+            "{:?}",
+            analysis.issues
+        );
+        assert!(
+            analysis
+                .issues
+                .iter()
+                .any(|issue| issue.code == "group_all_members_dead_unused"),
+            "{:?}",
+            analysis.issues
+        );
+    }
+
     #[test]
     fn prepares_compiled_routing_and_flattens_all_source_kinds() {
         let catalog = SourceCatalog {
@@ -1983,19 +2100,99 @@ mod tests {
             viewport: FlowViewport::default(),
         };
         let bare = serde_json::to_value(&doc).unwrap();
+        let mut bare_with_flag = bare.clone();
+        bare_with_flag["allow_degraded_groups"] = serde_json::json!(true);
         let wrapped =
             serde_json::json!({ "document": bare.clone(), "allow_degraded_groups": true });
 
         let plan_bare: PlanRequest = serde_json::from_value(bare.clone()).unwrap();
+        let plan_bare_flag: PlanRequest = serde_json::from_value(bare_with_flag).unwrap();
         let plan_wrapped: PlanRequest = serde_json::from_value(wrapped.clone()).unwrap();
-        assert_eq!(plan_bare.document, plan_wrapped.document);
-        assert!(!plan_bare.allow_degraded_groups);
-        assert!(plan_wrapped.allow_degraded_groups);
+        assert_eq!(plan_bare.0, plan_wrapped.0["document"]);
+        // The opt-in must work in the bare shape too: it used to be dropped
+        // there, so the same document planned differently depending on whether
+        // the caller wrapped it.
+        assert!(!plan_bare.into_parts(Locale::En).unwrap().1);
+        assert!(plan_bare_flag.into_parts(Locale::En).unwrap().1);
+        assert!(plan_wrapped.into_parts(Locale::En).unwrap().1);
 
-        let sim_bare: SimulateRequest = serde_json::from_value(bare).unwrap();
+        let mut bare_probe = bare.clone();
+        bare_probe["probe"] = serde_json::json!({ "domain": "example.com" });
+        let sim_bare: SimulateRequest = serde_json::from_value(bare_probe).unwrap();
         let sim_wrapped: SimulateRequest = serde_json::from_value(wrapped).unwrap();
-        assert_eq!(sim_bare.document, sim_wrapped.document);
-        assert_eq!(sim_bare.probe, RouteProbe::default());
+        let (bare_doc, bare_probe) = sim_bare.into_parts(Locale::En).unwrap();
+        let (wrapped_doc, wrapped_probe) = sim_wrapped.into_parts(Locale::En).unwrap();
+        assert_eq!(bare_doc, wrapped_doc);
+        // A probe sent alongside a bare graph is the answer the caller wants.
+        // Dropping it silently turned "matches netflix" into "matches nothing".
+        assert_eq!(bare_probe.domain.as_deref(), Some("example.com"));
+        assert_eq!(wrapped_probe, RouteProbe::default());
+    }
+
+    #[test]
+    fn plan_and_simulate_reject_a_probe_that_is_not_an_object() {
+        let doc = OrchestrationDocument {
+            version: ORCHESTRATION_VERSION,
+            nodes: vec![start_node(), end_node()],
+            edges: vec![FlowEdge::new("end-direct", "end", "direct")],
+            viewport: FlowViewport::default(),
+        };
+        let mut body = serde_json::to_value(&doc).unwrap();
+        body["probe"] = serde_json::json!("netflix");
+        let request: SimulateRequest = serde_json::from_value(body).unwrap();
+        let err = request.into_parts(Locale::En).unwrap_err();
+        assert_eq!(err.code, "invalid_probe");
+    }
+
+    /// An empty array is not a graph. `{"nodes":[]}` used to pass the guard,
+    /// normalize into the start/end/direct skeleton, and publish "everything
+    /// goes direct" over a working config (`PUT /orchestration` blanked the
+    /// draft the same way).
+    #[test]
+    fn document_payload_rejects_empty_graph_arrays() {
+        for empty in [
+            r#"{"nodes":[],"edges":[]}"#,
+            r#"{"nodes":[]}"#,
+            r#"{"edges":[]}"#,
+            r#"{"document":{"nodes":[],"edges":[]}}"#,
+            r#"{"document":{"nodes":[]}}"#,
+        ] {
+            let payload: DocumentPayload = serde_json::from_str(empty).unwrap();
+            assert_eq!(
+                payload.into_document(Locale::En).unwrap_err().code,
+                "empty_document",
+                "body {empty} must be rejected"
+            );
+        }
+
+        // A caller that sends real nodes keeps working, and the extra option
+        // keys in the same object are ignored rather than counted as a graph.
+        let with_flag: DocumentPayload =
+            serde_json::from_str(r#"{"nodes":[{"id":"start","type":"start","position":{"x":0,"y":0}}],"allow_degraded_groups":true}"#).unwrap();
+        assert!(with_flag.into_document(Locale::En).is_ok());
+    }
+
+    /// Migrating an old document up is intentional; accepting a *newer* one is
+    /// not. A v6 client's graph was normalized down to v5 and validated as v5,
+    /// so unknown-to-us fields were silently judged by v5 rules.
+    #[test]
+    fn document_payload_rejects_a_newer_document_version() {
+        let body = format!(
+            r#"{{"version":{},"nodes":[{{"id":"start","type":"start","position":{{"x":0,"y":0}}}}],"edges":[]}}"#,
+            ORCHESTRATION_VERSION + 1
+        );
+        let payload: DocumentPayload = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            payload.into_document(Locale::En).unwrap_err().code,
+            "unsupported_version"
+        );
+
+        let older = format!(
+            r#"{{"version":{},"nodes":[{{"id":"start","type":"start","position":{{"x":0,"y":0}}}}],"edges":[]}}"#,
+            ORCHESTRATION_VERSION - 1
+        );
+        let payload: DocumentPayload = serde_json::from_str(&older).unwrap();
+        assert!(payload.into_document(Locale::En).is_ok());
     }
 
     // --- API-key scope enforcement on the draft write ---------------------

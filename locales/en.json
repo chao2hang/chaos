@@ -879,5 +879,8 @@
   "common.removeOption": "Remove {label}",
   "common.select": "Select",
   "common.searchPlaceholder": "Search…",
-  "common.selectPlaceholder": "Select…"
+  "common.selectPlaceholder": "Select…",
+  "error.invalid_probe": "simulate probe must be an object with domain/dest_ip/geoip/geosite/protocol/dest_port",
+  "error.document_too_large": "The orchestration document exceeds a size limit (500 nodes, 1500 edges, 10000 sources, 128-char ids, 4096-char patterns)",
+  "error.unsupported_version": "The orchestration document declares a newer version than this server supports"
 }
