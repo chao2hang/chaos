@@ -28,4 +28,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
       - run: pnpm --dir apps/web check
+      # apps/web ships node:test suites (toast duration/cap, latency session);
+      # nothing ran them, so a broken pure helper could only be caught by hand.
+      - run: pnpm --dir apps/web test
       - run: pnpm --dir apps/web build
