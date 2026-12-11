@@ -4,6 +4,29 @@
 		<meta charset="utf-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
 		<meta name="text-scale" content="scale" />
+		<!--
+			Paint the stored theme and language before the bundle loads.
+			initTheme()/initLocale() only run on mount, which is after the first
+			paint: an operator who picked dark on a light-mode OS got a white
+			flash for ~250 ms, and a zh-CN reader got ~1 s of English markup on
+			every navigation. Both values live in localStorage, so they can be
+			applied here with no network cost. The defaults in app.css and the
+			layout stay as the no-JS / first-visit fallback.
+		-->
+		<script>
+			(() => {
+				try {
+					const theme = localStorage.getItem('chaos_theme');
+					if (theme === 'light' || theme === 'dark') {
+						document.documentElement.dataset.theme = theme;
+					}
+					const locale = localStorage.getItem('chaos_locale');
+					if (locale === 'zh-CN') document.documentElement.lang = 'zh-CN';
+				} catch {
+					/* private mode with storage disabled: keep the defaults */
+				}
+			})();
+		</script>
 		%sveltekit.head%
 	</head>
 	<body data-sveltekit-preload-data="hover">
