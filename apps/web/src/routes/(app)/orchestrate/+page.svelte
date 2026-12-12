@@ -99,7 +99,9 @@ import {
 		let lastHistoryAt = $state(0);
 		let mobilePanel = $state<'canvas' | 'inspector'>('canvas');
 		let libraryOpen = $state(false);
-		let inspectorOpen = $state(true);
+		/* Canvas-first: the inspector opens on selection, but an explicit close wins. */
+		let inspectorOpen = $state(false);
+		let inspectorDismissed = $state(false);
 		let needsRepublish = $state(false);
 		let validationToastSignature = '';
 	/**
@@ -285,6 +287,17 @@ import {
 			href: to?.url.href ?? null
 		});
 	});
+
+	$effect(() => {
+		if ((selectedNodeId || selectedEdgeId) && !inspectorOpen && !inspectorDismissed) {
+			inspectorOpen = true;
+		}
+	});
+
+	function toggleInspector() {
+		inspectorOpen = !inspectorOpen;
+		inspectorDismissed = !inspectorOpen;
+	}
 
 	$effect(() => {
 		if (typeof document === 'undefined') return;
@@ -849,7 +862,7 @@ function migrateDomains(
 					</div>
 					<div class="toolbar-actions">
 						<Button class="panel-toggle" variant={libraryOpen ? 'secondary' : 'ghost'} size="icon" icon={PanelLeft} aria-label={t('flow.library.title')} title={t('flow.library.title')} aria-expanded={libraryOpen} aria-controls="flow-node-library" onclick={() => (libraryOpen = !libraryOpen)} />
-						<Button class="panel-toggle inspector-toggle" variant={inspectorOpen ? 'secondary' : 'ghost'} size="icon" icon={PanelRight} aria-label={t('flow.inspector.title')} title={t('flow.inspector.title')} aria-expanded={inspectorOpen} aria-controls="flow-inspector" onclick={() => (inspectorOpen = !inspectorOpen)} />
+						<Button class="panel-toggle inspector-toggle" variant={inspectorOpen ? 'secondary' : 'ghost'} size="icon" icon={PanelRight} aria-label={t('flow.inspector.title')} title={t('flow.inspector.title')} aria-expanded={inspectorOpen} aria-controls="flow-inspector" onclick={toggleInspector} />
 						<span class="toolbar-divider"></span>
 						<Button variant="ghost" size="icon" icon={Undo2} disabled={!undoStack.length || !!busy} aria-label={t('flow.undo')} title={t('flow.undo')} onclick={undo} />
 						<Button variant="ghost" size="icon" icon={Redo2} disabled={!redoStack.length || !!busy} aria-label={t('flow.redo')} title={t('flow.redo')} onclick={redo} />

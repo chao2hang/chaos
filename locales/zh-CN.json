@@ -522,7 +522,7 @@
   "flow.test.reason.inverted_no_match": "取反（正向未命中）",
   "flow.canvas.title": "流程画布",
   "flow.canvas.summary": "{rules} 条规则 · {groups} 个节点组",
-  "flow.canvas.gestures": "两指滑动平移 · 双指捏合或 Ctrl/⌘ + 滚动缩放",
+  "flow.canvas.gestures": "滚轮或双指捏合缩放 · 拖拽平移",
   "flow.canvas.fitAll": "适应全部节点",
   "flow.canvas.zoomIn": "放大",
   "flow.canvas.zoomOut": "缩小",

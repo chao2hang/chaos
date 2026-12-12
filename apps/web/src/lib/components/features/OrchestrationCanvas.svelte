@@ -150,11 +150,9 @@
 		selectionKey="Shift"
 		multiSelectionKey="Control"
 		panOnDrag={true}
-		panOnScroll={true}
-		panOnScrollSpeed={1}
-		zoomOnScroll={false}
+		panOnScroll={false}
+		zoomOnScroll={true}
 		zoomOnPinch={true}
-		zoomActivationKey={['Control', 'Meta']}
 		zoomOnDoubleClick={false}
 		preventScrolling={true}
 	>

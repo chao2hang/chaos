@@ -522,7 +522,7 @@
   "flow.test.reason.inverted_no_match": "Inverted (no positive match)",
   "flow.canvas.title": "Flow canvas",
   "flow.canvas.summary": "{rules} rules · {groups} node groups",
-  "flow.canvas.gestures": "Scroll to pan · Pinch or Ctrl/⌘ + scroll to zoom",
+  "flow.canvas.gestures": "Scroll or pinch to zoom · Drag to pan",
   "flow.canvas.fitAll": "Fit all nodes",
   "flow.canvas.zoomIn": "Zoom in",
   "flow.canvas.zoomOut": "Zoom out",
