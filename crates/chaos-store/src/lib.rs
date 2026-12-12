@@ -237,8 +237,11 @@ mod tests {
             Some(db.canonicalize().unwrap())
         );
         assert_eq!(db.metadata().unwrap().permissions().mode() & 0o777, 0o600);
-        // A missing file after opening is an error, not an in-memory database.
+        // A path that is no longer a database file is an error, not an in-memory
+        // database. A directory keeps this deterministic: the pool may recreate a
+        // deleted file via `create_if_missing` when it replaces a failed connection.
         std::fs::rename(&db, dir.join("moved.db")).unwrap();
+        std::fs::create_dir(&db).unwrap();
         assert!(database_file(&pool).await.is_err());
         pool.close().await;
         std::fs::remove_dir_all(&relative).unwrap();
