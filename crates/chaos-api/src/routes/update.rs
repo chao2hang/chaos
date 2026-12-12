@@ -1,6 +1,7 @@
 //! Self-update: check GitHub releases, install packages, restart, and roll back on failure.
 
 use std::fs;
+use std::future::Future;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
@@ -53,7 +54,7 @@ pub struct VersionInfo {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateStatus {
     pub phase: String,
     pub target_version: Option<String>,
@@ -212,12 +213,13 @@ fn deserialize_flag<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result
 async fn check_update(
     _user: AdminUser,
     RequestLocale(locale): RequestLocale,
+    State(state): State<AppState>,
     Query(query): Query<CheckUpdateQuery>,
 ) -> Result<Json<CheckUpdateResponse>, ApiError> {
     if release_check_disabled() {
         return Ok(Json(CheckUpdateResponse {
             version: version_info(None, None, (None, None), read_dae_version_offloaded().await),
-            status: read_status().await,
+            status: read_status(&state, locale).await?,
         }));
     }
 
@@ -257,7 +259,7 @@ async fn check_update(
                 .unwrap_or((None, None)),
             read_dae_version_offloaded().await,
         ),
-        status: read_status().await,
+        status: read_status(&state, locale).await?,
     }))
 }
 
@@ -297,8 +299,12 @@ fn version_info(
     }
 }
 
-async fn update_status(_user: AdminUser) -> Result<Json<UpdateStatus>, ApiError> {
-    Ok(Json(read_status().await))
+async fn update_status(
+    _user: AdminUser,
+    RequestLocale(locale): RequestLocale,
+    State(state): State<AppState>,
+) -> Result<Json<UpdateStatus>, ApiError> {
+    Ok(Json(read_status(&state, locale).await?))
 }
 
 async fn apply_update(
@@ -343,7 +349,7 @@ async fn start_update(
     if !cfg!(target_os = "linux") || !systemd_available() {
         return Err(ApiError::bad_request("update_requires_systemd", locale));
     }
-    require_idle_status(Path::new(STATUS_FILE), locale).await?;
+    require_idle_status(Path::new(STATUS_FILE), locale, update_unit_idle).await?;
 
     let release = fetch_latest_release(locale).await?;
     let latest_version = release.tag_name.trim_start_matches('v').to_string();
@@ -590,26 +596,77 @@ async fn load_status(path: &Path) -> io::Result<UpdateStatus> {
     }
 }
 
-async fn read_status() -> UpdateStatus {
-    load_status(Path::new(STATUS_FILE))
-        .await
-        .unwrap_or_default()
+impl UpdateStatus {
+    fn is_idle(&self) -> bool {
+        matches!(
+            self.phase.as_str(),
+            "idle" | "failed" | "rolled_back" | "completed"
+        )
+    }
+
+    fn is_in_progress(&self) -> bool {
+        matches!(
+            self.phase.as_str(),
+            "downloading" | "installing" | "restarting" | "verifying"
+        )
+    }
 }
 
-pub(super) async fn require_idle_status(
-    path: &Path,
+async fn read_status(
+    state: &AppState,
     locale: chaos_i18n::Locale,
-) -> Result<(), ApiError> {
+) -> Result<UpdateStatus, ApiError> {
+    let path = Path::new(STATUS_FILE);
     let status = load_status(path).await.map_err(|error| {
         ApiError::internal_logged(locale, format!("read update status: {error}"))
     })?;
-    if !matches!(
-        status.phase.as_str(),
-        "idle" | "failed" | "rolled_back" | "completed"
-    ) {
+    if !status.is_in_progress() {
+        return Ok(status);
+    }
+    let Ok(_operation) = state.update_lock.try_lock() else {
+        return Ok(status);
+    };
+    reconcile_status(path, update_unit_idle)
+        .await
+        .map_err(|error| ApiError::internal_logged(locale, error))
+}
+
+pub(super) async fn require_idle_status<F: Future<Output = bool>>(
+    path: &Path,
+    locale: chaos_i18n::Locale,
+    unit_idle: impl FnOnce() -> F,
+) -> Result<(), ApiError> {
+    let status = reconcile_status(path, unit_idle)
+        .await
+        .map_err(|error| ApiError::internal_logged(locale, error))?;
+    if !status.is_idle() {
         return Err(ApiError::conflict("update_in_progress", locale));
     }
     Ok(())
+}
+
+// The caller holds update_lock, so only the systemd helper could still own an in-progress status.
+async fn reconcile_status<F: Future<Output = bool>>(
+    path: &Path,
+    unit_idle: impl FnOnce() -> F,
+) -> Result<UpdateStatus, String> {
+    let mut status = load_status(path)
+        .await
+        .map_err(|error| format!("read update status: {error}"))?;
+    if status.is_in_progress() && unit_idle().await {
+        let current = load_status(path)
+            .await
+            .map_err(|error| format!("re-read update status: {error}"))?;
+        if current != status {
+            return Ok(current);
+        }
+        status.phase = "failed".into();
+        status.message =
+            Some("Previous update was interrupted; no update service is running.".into());
+        status.finished_at = Some(chaos_store::now_rfc3339());
+        write_status(path, &status)?;
+    }
+    Ok(status)
 }
 
 pub(super) fn write_status(path: &Path, status: &UpdateStatus) -> Result<(), String> {
@@ -648,6 +705,35 @@ async fn prepare_update_snapshot(
 
 fn systemd_available() -> bool {
     Path::new("/usr/bin/systemd-run").is_file() && Path::new("/usr/bin/systemctl").is_file()
+}
+
+pub(super) async fn update_unit_idle() -> bool {
+    let mut command = tokio::process::Command::new("/usr/bin/systemctl");
+    command
+        .args([
+            "--system",
+            "show",
+            "-p",
+            "ActiveState",
+            "-p",
+            "Job",
+            UPDATE_UNIT,
+        ])
+        .kill_on_drop(true);
+    let result = tokio::time::timeout(Duration::from_secs(3), command.output()).await;
+    match result {
+        Ok(Ok(output)) if output.status.success() => {
+            inactive_update_unit(&String::from_utf8_lossy(&output.stdout))
+        }
+        _ => false,
+    }
+}
+
+fn inactive_update_unit(status: &str) -> bool {
+    status.lines().any(|line| line == "Job=")
+        && status
+            .lines()
+            .any(|line| matches!(line, "ActiveState=inactive" | "ActiveState=failed"))
 }
 
 // systemd can expand `$` in ExecStart arguments (and Debian 12 predates
@@ -914,9 +1000,85 @@ mod tests {
         let dir = PrivateDir::new(&std::env::temp_dir(), "chaos-update-status-").unwrap();
         let path = dir.path().join("status.json");
         let locale = chaos_i18n::Locale::En;
-        require_idle_status(&path, locale).await.unwrap();
+        require_idle_status(&path, locale, || std::future::ready(true))
+            .await
+            .unwrap();
         fs::write(&path, b"{").unwrap();
-        assert!(require_idle_status(&path, locale).await.is_err());
+        assert!(
+            require_idle_status(&path, locale, || std::future::ready(true))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn recovers_interrupted_updates_only_when_the_unit_is_idle() {
+        let dir = PrivateDir::new(&std::env::temp_dir(), "chaos-interrupted-update-").unwrap();
+        let path = dir.path().join("status.json");
+        let locale = chaos_i18n::Locale::En;
+        for phase in ["downloading", "installing", "restarting", "verifying"] {
+            let original = UpdateStatus {
+                phase: phase.into(),
+                target_version: Some("0.1.27".into()),
+                started_at: Some("2026-09-22T00:52:50Z".into()),
+                ..Default::default()
+            };
+            write_status(&path, &original).unwrap();
+            let error = require_idle_status(&path, locale, || std::future::ready(false))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, "update_in_progress");
+            assert_eq!(load_status(&path).await.unwrap(), original);
+
+            require_idle_status(&path, locale, || std::future::ready(true))
+                .await
+                .unwrap();
+            let recovered = load_status(&path).await.unwrap();
+            assert_eq!(recovered.phase, "failed");
+            assert_eq!(recovered.target_version, original.target_version);
+            assert_eq!(recovered.started_at, original.started_at);
+            assert!(recovered.finished_at.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn reconciliation_keeps_the_helpers_final_status() {
+        let dir = PrivateDir::new(&std::env::temp_dir(), "chaos-update-finishing-").unwrap();
+        let path = dir.path().join("status.json");
+        let busy = UpdateStatus {
+            phase: "verifying".into(),
+            ..Default::default()
+        };
+        write_status(&path, &busy).unwrap();
+        let completed = UpdateStatus {
+            phase: "completed".into(),
+            ..busy
+        };
+        let status = reconcile_status(&path, || {
+            write_status(&path, &completed).unwrap();
+            std::future::ready(true)
+        })
+        .await
+        .unwrap();
+        assert_eq!(status, completed);
+        assert_eq!(load_status(&path).await.unwrap(), completed);
+    }
+
+    #[test]
+    fn only_inactive_units_without_jobs_allow_recovery() {
+        for state in ["inactive", "failed"] {
+            assert!(inactive_update_unit(&format!(
+                "ActiveState={state}\nJob=\n"
+            )));
+        }
+        for state in ["active", "activating", "deactivating", "reloading"] {
+            assert!(!inactive_update_unit(&format!(
+                "ActiveState={state}\nJob=\n"
+            )));
+        }
+        assert!(!inactive_update_unit("ActiveState=inactive\nJob=42\n"));
+        assert!(!inactive_update_unit("ActiveState=inactive\n"));
+        assert!(!inactive_update_unit("Job=\n"));
     }
 
     #[test]

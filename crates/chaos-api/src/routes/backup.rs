@@ -412,23 +412,25 @@ async fn restore_backup(
         body.name,
         Path::new(super::update::STATUS_FILE),
         locale,
+        super::update::update_unit_idle,
     ))
     .await
     .map_err(|error| ApiError::internal_logged(locale, format!("restore task failed: {error}")))?
 }
 
-async fn restore_archive(
+async fn restore_archive<F: std::future::Future<Output = bool>>(
     state: AppState,
     name: String,
     status_path: &Path,
     locale: chaos_i18n::Locale,
+    unit_idle: impl FnOnce() -> F,
 ) -> Result<Json<RestoreResponse>, ApiError> {
     // Same lock order as update: operation first, then runtime (apply/publish).
     let _operation = state
         .update_lock
         .try_lock()
         .map_err(|_| ApiError::conflict("update_in_progress", locale))?;
-    super::update::require_idle_status(status_path, locale).await?;
+    super::update::require_idle_status(status_path, locale, unit_idle).await?;
     let _runtime = state.runtime_lock.lock().await;
     if state.database_replaced() {
         return Err(ApiError::conflict("database_restart_required", locale));
@@ -1159,15 +1161,16 @@ mod tests {
         let pool = chaos_store::connect("sqlite::memory:").await.unwrap();
         let state = AppState::new(pool, "test-secret".into());
         let guard = state.update_lock.clone().lock_owned().await;
-        let restore = || {
+        let restore = |unit_idle| {
             restore_archive(
                 state.clone(),
                 "invalid name".into(),
                 &status,
                 chaos_i18n::Locale::En,
+                move || std::future::ready(unit_idle),
             )
         };
-        assert_eq!(restore().await.unwrap_err().code, "update_in_progress");
+        assert_eq!(restore(true).await.unwrap_err().code, "update_in_progress");
         write_status(
             &status,
             &UpdateStatus {
@@ -1177,16 +1180,8 @@ mod tests {
         )
         .unwrap();
         drop(guard);
-        assert_eq!(restore().await.unwrap_err().code, "update_in_progress");
-        write_status(
-            &status,
-            &UpdateStatus {
-                phase: "rolled_back".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(restore().await.unwrap_err().code, "invalid_request");
+        assert_eq!(restore(false).await.unwrap_err().code, "update_in_progress");
+        assert_eq!(restore(true).await.unwrap_err().code, "invalid_request");
     }
 
     #[tokio::test]
