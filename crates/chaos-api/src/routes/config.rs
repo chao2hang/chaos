@@ -487,14 +487,17 @@ async fn export_config_bundle(
     let mut groups: Vec<ConfigBundleGroup> = chaos_store::list_groups(&state.pool)
         .await?
         .into_iter()
-        .map(|group| ConfigBundleGroup {
-            id: group.id,
-            name: group.name,
-            policy: group.policy,
-            filter_tag: group.filter_tag,
-            sort_order: group.sort_order,
-            created_at: group.created_at,
-            members: members_by_group.remove(&group.id).unwrap_or_default(),
+        .map(|group| {
+            let members = members_by_group.remove(&group.id).unwrap_or_default();
+            ConfigBundleGroup {
+                id: group.id,
+                name: group.name,
+                policy: group.policy,
+                filter_tag: group.filter_tag,
+                sort_order: group.sort_order,
+                created_at: group.created_at,
+                members,
+            }
         })
         .collect();
     for group in &mut groups {
@@ -1251,9 +1254,8 @@ mod tests {
         let mut bad_policy = sample_bundle();
         bad_policy.groups[0].policy = "round_robin".to_string();
         let mut duplicate_member = sample_bundle();
-        duplicate_member.groups[0]
-            .members
-            .push(duplicate_member.groups[0].members[0].clone());
+        let repeated = duplicate_member.groups[0].members[0].clone();
+        duplicate_member.groups[0].members.push(repeated);
         let mut orphan_member = sample_bundle();
         orphan_member.groups[0].members[0].node_id = "missing".to_string();
         let mut dangling_orchestration_source = sample_bundle();
