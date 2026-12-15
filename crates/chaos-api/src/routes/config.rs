@@ -814,7 +814,7 @@ fn orchestration_references_exist(
             .sources
             .iter()
             .chain(node.data.hops.iter())
-            .all(|source| source_exists(source))
+            .all(&source_exists)
     })
 }
 
