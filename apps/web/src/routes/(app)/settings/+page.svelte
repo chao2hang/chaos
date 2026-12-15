@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
-	import { Copy, KeyRound, Plus, Shield, Trash2, UserPlus } from '@lucide/svelte';
+	import { Copy, Download, KeyRound, Plus, Shield, Trash2, Upload, UserPlus } from '@lucide/svelte';
 	import {
 		listUsers,
 		createUser,
@@ -11,9 +11,12 @@
 		checkUpdate,
 		getUpdateStatus,
 		applyUpdate,
+		exportConfigBundle,
+		importConfigBundle,
 		ApiClientError,
 		type UserDto,
 		type ApiKeyDto,
+		type ConfigBundle,
 		type VersionInfo,
 		type UpdateStatus
 	} from '$lib/api';
@@ -70,6 +73,10 @@
 	let updating = $state(false);
 	let confirmUpdate = $state(false);
 	let statusTimer: ReturnType<typeof setInterval> | null = null;
+	let exportingConfig = $state(false);
+	let importingConfig = $state(false);
+	let configFileInput = $state<HTMLInputElement | null>(null);
+	let pendingImport = $state<{ name: string; bundle: ConfigBundle } | null>(null);
 
 	async function load() {
 		try {
@@ -264,6 +271,78 @@
 		}
 	}
 
+	async function exportConfig() {
+		exportingConfig = true;
+		try {
+			const bundle = await exportConfigBundle();
+			const blob = new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+			const url = URL.createObjectURL(blob);
+			const link = document.createElement('a');
+			link.href = url;
+			link.download = `chaos-config-${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
+			document.body.appendChild(link);
+			link.click();
+			link.remove();
+			URL.revokeObjectURL(url);
+			toast.success({ title: t('settings.configExported') });
+		} catch (cause) {
+			toast.error({
+				title:
+					cause instanceof ApiClientError ? apiErrorText(cause) : t('settings.configExportFailed')
+			});
+		} finally {
+			exportingConfig = false;
+		}
+	}
+
+	async function onConfigFileSelected(event: Event) {
+		const input = event.currentTarget as HTMLInputElement;
+		const file = input.files?.[0];
+		input.value = '';
+		if (!file) return;
+		try {
+			const raw = JSON.parse(await file.text()) as Partial<ConfigBundle>;
+			if (
+				!raw ||
+				raw.format !== 'chaos-config' ||
+				raw.version !== 1 ||
+				!Array.isArray(raw.subscriptions) ||
+				!Array.isArray(raw.nodes)
+			) {
+				toast.error({ title: t('settings.configImportInvalid') });
+				return;
+			}
+			pendingImport = { name: file.name, bundle: raw as ConfigBundle };
+		} catch {
+			toast.error({ title: t('settings.configImportInvalid') });
+		}
+	}
+
+	async function confirmImportConfig() {
+		if (!pendingImport) return;
+		importingConfig = true;
+		try {
+			const result = await importConfigBundle(pendingImport.bundle);
+			toast.success({
+				title: t('settings.configImported', {
+					subscriptions: result.subscriptions_imported,
+					nodes: result.nodes_imported
+				})
+			});
+			if (result.needs_republish) {
+				toast.warning({ title: t('settings.configRepublishNeeded') });
+			}
+			pendingImport = null;
+		} catch (cause) {
+			toast.error({
+				title:
+					cause instanceof ApiClientError ? apiErrorText(cause) : t('settings.configImportFailed')
+			});
+		} finally {
+			importingConfig = false;
+		}
+	}
+
 	function formatDate(iso: string): string {
 		try {
 			return new Date(iso).toLocaleDateString();
@@ -329,6 +408,41 @@
 				>
 					{t('settings.updateNow')}
 				</Button>
+			</div>
+		</div>
+	</Section>
+
+	<Section
+		title={t('settings.configTransferTitle')}
+		description={t('settings.configTransferDescription')}
+	>
+		<div class="config-transfer">
+			<p class="config-hint">{t('settings.configTransferHint')}</p>
+			<div class="config-actions">
+				<Button
+					variant="secondary"
+					icon={Download}
+					loading={exportingConfig}
+					onclick={() => void exportConfig()}
+				>
+					{t('settings.configExport')}
+				</Button>
+				<Button
+					variant="secondary"
+					icon={Upload}
+					loading={importingConfig}
+					disabled={exportingConfig}
+					onclick={() => configFileInput?.click()}
+				>
+					{t('settings.configImport')}
+				</Button>
+				<input
+					bind:this={configFileInput}
+					class="sr-only"
+					type="file"
+					accept=".json,application/json"
+					onchange={onConfigFileSelected}
+				/>
 			</div>
 		</div>
 	</Section>
@@ -454,6 +568,21 @@
 />
 
 <ConfirmDialog
+	open={!!pendingImport}
+	title={t('settings.configImportConfirmTitle')}
+	description={t('settings.configImportConfirmDescription', {
+		name: pendingImport?.name ?? '',
+		subscriptions: pendingImport?.bundle.subscriptions.length ?? 0,
+		nodes: pendingImport?.bundle.nodes.length ?? 0
+	})}
+	confirmLabel={t('settings.configImport')}
+	cancelLabel={t('common.cancel')}
+	busy={importingConfig}
+	onconfirm={confirmImportConfig}
+	oncancel={() => (pendingImport = null)}
+/>
+
+<ConfirmDialog
 	open={!!revokeKeyTarget}
 	title={t('settings.revokeApiKeyTitle')}
 	description={t('settings.revokeApiKeyDescription', { name: revokeKeyTarget?.name ?? '' })}
@@ -484,6 +613,9 @@
 	}
 
 	.key-toolbar { display: flex; justify-content: flex-end; }
+	.config-transfer { display: grid; gap: var(--space-3); }
+	.config-hint { margin: 0; color: var(--ink-muted); font-size: 0.78rem; }
+	.config-actions { display: flex; gap: var(--space-2); flex-wrap: wrap; }
 	.key-form { margin-top: var(--space-4); }
 	.scope-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2); }
 	.scope-option { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-2); border: 1px solid var(--line); border-radius: var(--radius-sm); font-family: var(--font-mono); font-size: 0.72rem; }

@@ -262,6 +262,47 @@ export type SubscriptionDto = {
 	next_refresh_at: string | null;
 };
 
+export type ConfigBundleFormat = 'chaos-config';
+
+export type ConfigBundleSubscription = {
+	id: string;
+	tag: string | null;
+	url: string;
+	updated_at: string;
+	status: string;
+	refresh_interval_hours: number;
+	last_refreshed_at: string | null;
+	next_refresh_at: string | null;
+};
+
+export type ConfigBundleNode = {
+	id: string;
+	name: string;
+	tag: string | null;
+	link: string;
+	protocol: string | null;
+	address: string | null;
+	subscription_id: string | null;
+	created_at: string;
+	country_code: string | null;
+};
+
+export type ConfigBundle = {
+	format: ConfigBundleFormat;
+	version: number;
+	exported_at?: string | null;
+	app_version?: string | null;
+	subscriptions: ConfigBundleSubscription[];
+	nodes: ConfigBundleNode[];
+};
+
+export type ImportConfigBundleResult = {
+	ok: boolean;
+	subscriptions_imported: number;
+	nodes_imported: number;
+	needs_republish: boolean;
+};
+
 export type LatencyDto = {
 	id: string;
 	latency_ms: number | null;
@@ -575,6 +616,17 @@ export function deleteNode(id: string) {
 
 export function listSubscriptions() {
 	return api<{ subscriptions: SubscriptionDto[] }>('/api/v1/subscriptions');
+}
+
+export function exportConfigBundle() {
+	return api<ConfigBundle>('/api/v1/config/bundle/export');
+}
+
+export function importConfigBundle(bundle: ConfigBundle) {
+	return api<ImportConfigBundleResult>('/api/v1/config/bundle/import', {
+		method: 'POST',
+		body: JSON.stringify(bundle)
+	});
 }
 
 export function importSubscription(url: string, tag?: string) {
