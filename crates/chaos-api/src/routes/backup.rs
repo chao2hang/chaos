@@ -1455,8 +1455,9 @@ mod tests {
     }
 
     /// The other direction: a backup taken *before* the current release
-    /// (schema 8, no `api_keys`) must still restore. Rejecting it would make
-    /// every backup older than the running build useless.
+    /// (schema 8, no `api_keys`, no password-rotation stamp) must still
+    /// restore. Rejecting it would make every backup older than the running
+    /// build useless.
     #[tokio::test]
     async fn restore_accepts_a_database_from_an_older_release() {
         let _guard = ENV_LOCK.lock().await;
@@ -1485,8 +1486,10 @@ mod tests {
             crate::auth::issue_token("u1", "admin", &state.jwt_secret).unwrap()
         };
 
-        // Roll the snapshot back to schema 8 by dropping the newest migration's
-        // table and its ledger row.
+        // Roll the snapshot back to schema 8 by undoing the two newest
+        // migrations — dropping `api_keys`, dropping the users password-change
+        // column — and their ledger rows. Extending this rollback with every
+        // new migration is what keeps the fixture an honest older release.
         let older = dir.join("older.db");
         sqlx::query("VACUUM INTO ?")
             .bind(older.to_string_lossy().to_string())
@@ -1498,7 +1501,11 @@ mod tests {
             .execute(&older_pool)
             .await
             .unwrap();
-        sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 9")
+        sqlx::query("ALTER TABLE users DROP COLUMN password_changed_at")
+            .execute(&older_pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version IN (9, 10)")
             .execute(&older_pool)
             .await
             .unwrap();
@@ -1519,7 +1526,8 @@ mod tests {
         std::env::set_var("CHAOS_BACKUP_DIR", &backups);
         std::env::set_var("CHAOS_DAE_WORK_DIR", dir.join("dae"));
 
-        // The trial can apply migration 009, but must not change the input.
+        // The trial can replay migrations 009 and 010 onto the copy, but must
+        // not change the input.
         let archived = fs::read(&older).unwrap();
         inspect_staged_database(&older, chaos_i18n::Locale::En)
             .await

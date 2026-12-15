@@ -6,7 +6,7 @@
 
 use sqlx::SqlitePool;
 
-use crate::models::User;
+use crate::models::{now_rfc3339, User};
 
 pub async fn count_users(pool: &SqlitePool) -> Result<i64, sqlx::Error> {
     let (n,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM users")
@@ -61,7 +61,7 @@ pub async fn create_first_admin_user(
 pub async fn find_user_by_id(pool: &SqlitePool, id: &str) -> Result<Option<User>, sqlx::Error> {
     sqlx::query_as::<_, User>(
         r#"
-        SELECT id, username, password_hash, created_at, role
+        SELECT id, username, password_hash, created_at, role, password_changed_at
         FROM users
         WHERE id = ?1
         "#,
@@ -100,7 +100,7 @@ pub async fn find_user_by_username(
 ) -> Result<Option<User>, sqlx::Error> {
     sqlx::query_as::<_, User>(
         r#"
-        SELECT id, username, password_hash, created_at, role
+        SELECT id, username, password_hash, created_at, role, password_changed_at
         FROM users
         WHERE username = ?1
         "#,
@@ -114,7 +114,7 @@ pub async fn find_user_by_username(
 pub async fn list_users(pool: &SqlitePool) -> Result<Vec<User>, sqlx::Error> {
     sqlx::query_as::<_, User>(
         r#"
-        SELECT id, username, password_hash, created_at, role
+        SELECT id, username, password_hash, created_at, role, password_changed_at
         FROM users
         ORDER BY created_at ASC
         "#,
@@ -130,6 +130,27 @@ pub async fn delete_user(pool: &SqlitePool, id: &str) -> Result<bool, sqlx::Erro
         .execute(pool)
         .await?;
     Ok(result.rows_affected() > 0)
+}
+
+/// Set a new password hash and stamp `password_changed_at`, which revokes every
+/// JWT issued before the change. Returns the updated row, or `None` when the
+/// id does not exist.
+pub async fn update_user_password(
+    pool: &SqlitePool,
+    user_id: &str,
+    new_password_hash: &str,
+) -> Result<Option<User>, sqlx::Error> {
+    let result =
+        sqlx::query("UPDATE users SET password_hash = ?, password_changed_at = ? WHERE id = ?")
+            .bind(new_password_hash)
+            .bind(now_rfc3339())
+            .bind(user_id)
+            .execute(pool)
+            .await?;
+    if result.rows_affected() == 0 {
+        return Ok(None);
+    }
+    find_user_by_id(pool, user_id).await
 }
 
 #[cfg(test)]
@@ -173,5 +194,38 @@ mod tests {
         let second = create_user(&pool, "staff", "h2").await.unwrap();
         assert_eq!(second.role, "user");
         assert!(!second.is_admin());
+    }
+
+    /// A password change must be visible on the next read: new hash plus a
+    /// parseable `password_changed_at` stamp, which the JWT check compares
+    /// token issue times against.
+    #[tokio::test]
+    async fn update_user_password_sets_hash_and_change_stamp() {
+        let pool = connect("sqlite::memory:").await.unwrap();
+        migrate(&pool).await.unwrap();
+
+        let created = create_admin_user(&pool, "admin", "old-hash").await.unwrap();
+        assert_eq!(created.password_changed_at, None);
+
+        let updated = update_user_password(&pool, &created.id, "new-hash")
+            .await
+            .unwrap()
+            .expect("existing id must update");
+        assert_eq!(updated.id, created.id);
+        assert_eq!(updated.username, "admin");
+        assert_eq!(updated.password_hash, "new-hash");
+        let stamp = updated.password_changed_at.expect("stamp must be set");
+        assert!(crate::parse_rfc3339(&stamp).is_some());
+
+        // The new hash and stamp persist beyond the call that wrote them.
+        let found = find_user_by_id(&pool, &created.id).await.unwrap().unwrap();
+        assert_eq!(found.password_hash, "new-hash");
+        assert_eq!(found.password_changed_at.as_deref(), Some(stamp.as_str()));
+
+        // Unknown id: nothing updated, nothing returned.
+        assert!(update_user_password(&pool, "missing", "x")
+            .await
+            .unwrap()
+            .is_none());
     }
 }

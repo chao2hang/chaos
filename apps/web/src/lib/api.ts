@@ -123,6 +123,9 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
 			token &&
 			!path.includes('/auth/login') &&
 			!path.includes('/auth/setup') &&
+			// A wrong current password on /auth/password is also a 401; it must
+			// surface in the form instead of ending the session.
+			!path.includes('/auth/password') &&
 			typeof window !== 'undefined' &&
 			!sessionRedirectPending
 		) {
@@ -167,6 +170,19 @@ export function login(username: string, password: string) {
 	return api<TokenResponse>('/api/v1/auth/login', {
 		method: 'POST',
 		body: JSON.stringify({ username, password })
+	});
+}
+
+export function changePassword(currentPassword: string, newPassword: string) {
+	// The server revokes every token issued before the change — including this
+	// session's — so the response carries a fresh one that must replace the
+	// stored token for the session to survive.
+	return api<TokenResponse>('/api/v1/auth/password', {
+		method: 'POST',
+		body: JSON.stringify({ current_password: currentPassword, new_password: newPassword })
+	}).then((res) => {
+		setToken(res.token);
+		return res;
 	});
 }
 
