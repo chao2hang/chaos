@@ -7,9 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Package version without leading v (default: 0.1.0)"
+        description: "Package version without leading v (default: workspace version from Cargo.toml)"
         required: false
-        default: "0.1.21"
+        # No hardcoded default: the resolve step derives the version from
+        # Cargo.toml when this is empty, so the workflow cannot go stale.
+        default: ""
 
 permissions:
   contents: write
@@ -72,7 +74,10 @@ jobs:
           fi
           VERSION="${VERSION#v}"
           if [ -z "$VERSION" ]; then
-            VERSION="0.1.0"
+            # No version given: derive it from the workspace instead of
+            # hardcoding a fallback that goes stale. The first `version = `
+            # line in Cargo.toml is [workspace.package]'s.
+            VERSION="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Building version $VERSION for ${{ matrix.arch }}"
