@@ -12,6 +12,9 @@ pub struct User {
     pub created_at: String,
     /// `admin` | `user` — first setup account is always `admin`.
     pub role: String,
+    /// RFC 3339 timestamp of the last password change; `None` until the first
+    /// change. JWTs issued before it no longer authenticate.
+    pub password_changed_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
@@ -120,6 +123,7 @@ impl User {
             password_hash: password_hash.into(),
             created_at: Utc::now().to_rfc3339(),
             role: role.into(),
+            password_changed_at: None,
         }
     }
 
