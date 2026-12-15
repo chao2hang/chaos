@@ -1,6 +1,6 @@
 //! Config import/export: dae config download plus portable subscription/node bundles.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
@@ -12,11 +12,18 @@ use chaos_i18n::Locale;
 use serde::{Deserialize, Serialize};
 
 use chaos_core::config_render::{render_dae_config_with_network, NodeForConfig};
+use chaos_core::orchestration::{
+    FlowNodeKind, GroupSource, OrchestrationDocument, ORCHESTRATION_VERSION,
+};
 
 use crate::auth::AdminUser;
 use crate::error::ApiError;
 use crate::locale::RequestLocale;
+use crate::routes::groups::GROUP_POLICIES;
 use crate::routes::network::load_network_config;
+use crate::routes::orchestration::{
+    check_document_limits, normalize_document, read_persisted_document,
+};
 use crate::routes::runtime::load_config_plane;
 use crate::state::AppState;
 
@@ -34,10 +41,12 @@ pub struct ImportConfigResponse {
 }
 
 const CONFIG_BUNDLE_FORMAT: &str = "chaos-config";
-const CONFIG_BUNDLE_VERSION: u32 = 1;
+const CONFIG_BUNDLE_VERSION: u32 = 2;
 const MAX_CONFIG_BUNDLE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_BUNDLE_SUBSCRIPTIONS: usize = 2_000;
 const MAX_BUNDLE_NODES: usize = 50_000;
+const MAX_BUNDLE_GROUPS: usize = 5_000;
+const MAX_BUNDLE_GROUP_MEMBERS: usize = 200_000;
 const MAX_BUNDLE_ID_CHARS: usize = 200;
 const MAX_BUNDLE_NAME_CHARS: usize = 512;
 const MAX_BUNDLE_LINK_CHARS: usize = 8_192;
@@ -52,6 +61,10 @@ pub struct ConfigBundle {
     pub app_version: Option<String>,
     pub subscriptions: Vec<ConfigBundleSubscription>,
     pub nodes: Vec<ConfigBundleNode>,
+    #[serde(default)]
+    pub groups: Vec<ConfigBundleGroup>,
+    #[serde(default)]
+    pub orchestration: Option<OrchestrationDocument>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -91,11 +104,46 @@ pub struct ConfigBundleNode {
     pub country_code: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ConfigBundleGroup {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "default_group_policy")]
+    pub policy: String,
+    #[serde(default)]
+    pub filter_tag: Option<String>,
+    #[serde(default)]
+    pub sort_order: i64,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub members: Vec<ConfigBundleGroupMember>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ConfigBundleGroupMember {
+    pub node_id: String,
+    #[serde(default = "default_group_member_weight")]
+    pub weight: i64,
+    #[serde(default)]
+    pub sort_order: i64,
+}
+
+fn default_group_policy() -> String {
+    "min_moving_avg".to_string()
+}
+
+fn default_group_member_weight() -> i64 {
+    1
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ImportConfigBundleResponse {
     pub ok: bool,
     pub subscriptions_imported: usize,
     pub nodes_imported: usize,
+    pub groups_imported: usize,
+    pub orchestration_imported: bool,
     pub needs_republish: bool,
 }
 
@@ -220,11 +268,14 @@ fn validate_config_bundle(
     mut bundle: ConfigBundle,
     locale: Locale,
 ) -> Result<ConfigBundle, ApiError> {
-    if bundle.format != CONFIG_BUNDLE_FORMAT || bundle.version != CONFIG_BUNDLE_VERSION {
+    if bundle.format != CONFIG_BUNDLE_FORMAT
+        || !(1..=CONFIG_BUNDLE_VERSION).contains(&bundle.version)
+    {
         return Err(invalid_bundle(locale));
     }
     if bundle.subscriptions.len() > MAX_BUNDLE_SUBSCRIPTIONS
         || bundle.nodes.len() > MAX_BUNDLE_NODES
+        || bundle.groups.len() > MAX_BUNDLE_GROUPS
     {
         return Err(invalid_bundle(locale));
     }
@@ -309,6 +360,69 @@ fn validate_config_bundle(
         }
     }
 
+    let mut group_ids = HashSet::new();
+    let mut group_names = HashSet::new();
+    let mut member_count = 0usize;
+    for group in &mut bundle.groups {
+        group.id = group.id.trim().to_string();
+        if !valid_bundle_id(&group.id) || !group_ids.insert(group.id.clone()) {
+            return Err(invalid_bundle(locale));
+        }
+        group.name = group.name.trim().to_string();
+        if group.name.is_empty() || group.name.chars().count() > MAX_BUNDLE_NAME_CHARS {
+            return Err(invalid_bundle(locale));
+        }
+        let normalized_name = chaos_core::config_render::normalized_dae_identifier(&group.name)
+            .ok_or_else(|| invalid_bundle(locale))?;
+        if chaos_core::config_render::is_reserved_dae_identifier(&normalized_name)
+            || !group_names.insert(normalized_name.to_ascii_lowercase())
+        {
+            return Err(invalid_bundle(locale));
+        }
+        group.policy = group.policy.trim().to_string();
+        if !GROUP_POLICIES.contains(&group.policy.as_str()) {
+            return Err(invalid_bundle(locale));
+        }
+        group.filter_tag = normalized_optional(group.filter_tag.take());
+        if group.filter_tag.as_deref().is_some_and(|tag| {
+            tag.len() > 128
+                || tag
+                    .chars()
+                    .any(|character| matches!(character, '\r' | '\n' | '(' | ')' | ','))
+        }) {
+            return Err(invalid_bundle(locale));
+        }
+        normalize_required_timestamp(&mut group.created_at, locale)?;
+
+        let mut member_node_ids = HashSet::new();
+        for member in &mut group.members {
+            member.node_id = member.node_id.trim().to_string();
+            if !valid_bundle_id(&member.node_id)
+                || !member_node_ids.insert(member.node_id.clone())
+                || !(1..=99).contains(&member.weight)
+            {
+                return Err(invalid_bundle(locale));
+            }
+        }
+        member_count = member_count.saturating_add(group.members.len());
+        if member_count > MAX_BUNDLE_GROUP_MEMBERS {
+            return Err(invalid_bundle(locale));
+        }
+    }
+
+    if let Some(document) = bundle.orchestration.take() {
+        if document.version == 0 || document.version > ORCHESTRATION_VERSION {
+            return Err(invalid_bundle(locale));
+        }
+        let document = normalize_document(document);
+        check_document_limits(&document, locale).map_err(|_| invalid_bundle(locale))?;
+        let report = document.validate();
+        if !report.valid || !report.dae_compatible {
+            return Err(invalid_bundle(locale));
+        }
+        bundle.orchestration = Some(document);
+    }
+
     Ok(bundle)
 }
 
@@ -358,6 +472,42 @@ async fn export_config_bundle(
     subscriptions.sort_by(|left, right| left.id.cmp(&right.id));
     nodes.sort_by(|left, right| left.id.cmp(&right.id));
 
+    let members = chaos_store::list_all_group_members(&state.pool).await?;
+    let mut members_by_group: HashMap<String, Vec<ConfigBundleGroupMember>> = HashMap::new();
+    for member in members {
+        members_by_group
+            .entry(member.group_id)
+            .or_default()
+            .push(ConfigBundleGroupMember {
+                node_id: member.node_id,
+                weight: member.weight,
+                sort_order: member.sort_order,
+            });
+    }
+    let mut groups: Vec<ConfigBundleGroup> = chaos_store::list_groups(&state.pool)
+        .await?
+        .into_iter()
+        .map(|group| ConfigBundleGroup {
+            id: group.id,
+            name: group.name,
+            policy: group.policy,
+            filter_tag: group.filter_tag,
+            sort_order: group.sort_order,
+            created_at: group.created_at,
+            members: members_by_group.remove(&group.id).unwrap_or_default(),
+        })
+        .collect();
+    for group in &mut groups {
+        group.members.sort_by(|left, right| {
+            left.sort_order
+                .cmp(&right.sort_order)
+                .then_with(|| left.node_id.cmp(&right.node_id))
+        });
+    }
+    groups.sort_by(|left, right| left.id.cmp(&right.id));
+
+    let orchestration = export_effective_orchestration(&state, locale).await?;
+
     Ok(Json(ConfigBundle {
         format: CONFIG_BUNDLE_FORMAT.to_string(),
         version: CONFIG_BUNDLE_VERSION,
@@ -365,7 +515,39 @@ async fn export_config_bundle(
         app_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         subscriptions,
         nodes,
+        groups,
+        orchestration,
     }))
+}
+
+async fn export_effective_orchestration(
+    state: &AppState,
+    locale: Locale,
+) -> Result<Option<OrchestrationDocument>, ApiError> {
+    if let Some(raw) =
+        chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_DRAFT).await?
+    {
+        return Ok(Some(normalize_document(read_persisted_document(
+            &raw, "draft", locale,
+        )?)));
+    }
+    if let Some(published) = crate::routes::runtime::load_published_graph(state, locale).await? {
+        return Ok(Some(normalize_document(published.document)));
+    }
+    if let Some(raw) =
+        chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_FLOW).await?
+    {
+        let (document, _) = crate::routes::runtime::compile_published_document(&raw, locale)?;
+        return Ok(Some(normalize_document(document)));
+    }
+    if let Some(raw) =
+        chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_FLOW_LEGACY).await?
+    {
+        return Ok(Some(normalize_document(read_persisted_document(
+            &raw, "legacy", locale,
+        )?)));
+    }
+    Ok(None)
 }
 
 /// Merge a portable config bundle into the database.
@@ -403,6 +585,52 @@ async fn import_config_bundle(
             .as_deref()
             .is_some_and(|id| !known_subscriptions.contains(id))
         {
+            return Err(invalid_bundle(locale));
+        }
+    }
+
+    let mut known_node_ids: HashSet<String> =
+        sqlx::query_scalar::<_, String>("SELECT id FROM nodes")
+            .fetch_all(&mut *tx)
+            .await?
+            .into_iter()
+            .collect();
+    for node in &bundle.nodes {
+        known_node_ids.insert(node.id.clone());
+    }
+    let existing_groups: Vec<(String, String)> = sqlx::query_as("SELECT id, name FROM groups")
+        .fetch_all(&mut *tx)
+        .await?;
+    for group in &bundle.groups {
+        if group
+            .members
+            .iter()
+            .any(|member| !known_node_ids.contains(&member.node_id))
+        {
+            return Err(invalid_bundle(locale));
+        }
+        let normalized = chaos_core::config_render::normalized_dae_identifier(&group.name)
+            .ok_or_else(|| invalid_bundle(locale))?;
+        if existing_groups.iter().any(|(id, name)| {
+            id != &group.id
+                && chaos_core::config_render::normalized_dae_identifier(name)
+                    .is_some_and(|name| name.eq_ignore_ascii_case(&normalized))
+        }) {
+            return Err(invalid_bundle(locale));
+        }
+    }
+    let mut known_group_ids: HashSet<String> =
+        existing_groups.into_iter().map(|(id, _)| id).collect();
+    for group in &bundle.groups {
+        known_group_ids.insert(group.id.clone());
+    }
+    if let Some(document) = &bundle.orchestration {
+        if !orchestration_references_exist(
+            document,
+            &known_node_ids,
+            &known_subscriptions,
+            &known_group_ids,
+        ) {
             return Err(invalid_bundle(locale));
         }
     }
@@ -472,14 +700,69 @@ async fn import_config_bundle(
         .await?;
     }
 
+    for group in &bundle.groups {
+        sqlx::query(
+            r#"
+            INSERT INTO groups (id, name, policy, filter_tag, sort_order, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+            ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                policy = excluded.policy,
+                filter_tag = excluded.filter_tag,
+                sort_order = excluded.sort_order
+            "#,
+        )
+        .bind(&group.id)
+        .bind(&group.name)
+        .bind(&group.policy)
+        .bind(&group.filter_tag)
+        .bind(group.sort_order)
+        .bind(&group.created_at)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM group_members WHERE group_id = ?")
+            .bind(&group.id)
+            .execute(&mut *tx)
+            .await?;
+        for member in &group.members {
+            sqlx::query(
+                "INSERT INTO group_members (group_id, node_id, weight, sort_order)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )
+            .bind(&group.id)
+            .bind(&member.node_id)
+            .bind(member.weight)
+            .bind(member.sort_order)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+
+    if let Some(document) = &bundle.orchestration {
+        let raw = serde_json::to_string(document)
+            .map_err(|error| ApiError::internal_logged(locale, error))?;
+        sqlx::query(
+            "INSERT INTO config_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )
+        .bind(chaos_store::META_ORCHESTRATION_DRAFT)
+        .bind(raw)
+        .execute(&mut *tx)
+        .await?;
+    }
+
     let has_published_flow =
         sqlx::query_scalar::<_, String>("SELECT value FROM config_meta WHERE key = ?1")
             .bind(chaos_store::META_ORCHESTRATION_FLOW)
             .fetch_optional(&mut *tx)
             .await?
             .is_some();
-    let needs_republish =
-        has_published_flow && (!bundle.subscriptions.is_empty() || !bundle.nodes.is_empty());
+    let orchestration_imported = bundle.orchestration.is_some();
+    let needs_republish = orchestration_imported
+        || (has_published_flow
+            && (!bundle.subscriptions.is_empty()
+                || !bundle.nodes.is_empty()
+                || !bundle.groups.is_empty()));
     if needs_republish {
         sqlx::query(
             "INSERT INTO config_meta (key, value) VALUES (?1, ?2)
@@ -496,8 +779,40 @@ async fn import_config_bundle(
         ok: true,
         subscriptions_imported: bundle.subscriptions.len(),
         nodes_imported: bundle.nodes.len(),
+        groups_imported: bundle.groups.len(),
+        orchestration_imported,
         needs_republish,
     }))
+}
+
+fn orchestration_references_exist(
+    document: &OrchestrationDocument,
+    known_nodes: &HashSet<String>,
+    known_subscriptions: &HashSet<String>,
+    known_groups: &HashSet<String>,
+) -> bool {
+    let canvas_groups: HashSet<&str> = document
+        .nodes
+        .iter()
+        .filter(|node| node.kind == FlowNodeKind::NodeGroup)
+        .flat_map(|node| {
+            std::iter::once(node.id.as_str()).chain(node.data.runtime_group_id.as_deref())
+        })
+        .collect();
+    let source_exists = |source: &GroupSource| match source {
+        GroupSource::Node { id, .. } => known_nodes.contains(id),
+        GroupSource::Subscription { id, .. } => known_subscriptions.contains(id),
+        GroupSource::Group { id, .. } => {
+            canvas_groups.contains(id.as_str()) || known_groups.contains(id)
+        }
+    };
+    document.nodes.iter().all(|node| {
+        node.data
+            .sources
+            .iter()
+            .chain(node.data.hops.iter())
+            .all(|source| source_exists(source))
+    })
 }
 
 pub fn config_router() -> Router<AppState> {
@@ -624,7 +939,35 @@ mod tests {
                 created_at: "2026-01-01T00:00:00+00:00".to_string(),
                 country_code: Some("US".to_string()),
             }],
+            groups: vec![ConfigBundleGroup {
+                id: "group-1".to_string(),
+                name: "HK".to_string(),
+                policy: "min_moving_avg".to_string(),
+                filter_tag: None,
+                sort_order: 1,
+                created_at: "2026-01-01T00:00:00+00:00".to_string(),
+                members: vec![ConfigBundleGroupMember {
+                    node_id: "node-1".to_string(),
+                    weight: 2,
+                    sort_order: 0,
+                }],
+            }],
+            orchestration: Some(sample_orchestration()),
         }
+    }
+
+    fn sample_orchestration() -> OrchestrationDocument {
+        let mut document = OrchestrationDocument::default();
+        let group = document
+            .nodes
+            .iter_mut()
+            .find(|node| node.kind == FlowNodeKind::NodeGroup)
+            .expect("default orchestration has a group");
+        group.data.sources.push(GroupSource::Node {
+            id: "node-1".to_string(),
+            weight: 1,
+        });
+        document
     }
 
     async fn post_bundle(app: &Router, token: &str, bundle: &ConfigBundle) -> Response {
@@ -688,6 +1031,19 @@ mod tests {
             .execute(&state.pool)
             .await
             .unwrap();
+        let group = chaos_store::insert_group(&state.pool, "HK", "min_moving_avg", None, 1)
+            .await
+            .unwrap();
+        chaos_store::replace_group_members(&state.pool, &group.id, &[(node.id.clone(), 2, 0)])
+            .await
+            .unwrap();
+        chaos_store::set_meta(
+            &state.pool,
+            chaos_store::META_ORCHESTRATION_DRAFT,
+            &serde_json::to_string(&sample_orchestration()).unwrap(),
+        )
+        .await
+        .unwrap();
         let token = issue_token("u1", "admin", &state.jwt_secret).unwrap();
 
         let res = app
@@ -734,6 +1090,15 @@ mod tests {
             Some(subscription.id.as_str())
         );
         assert_eq!(exported_node.country_code.as_deref(), Some("HK"));
+        assert_eq!(bundle.groups.len(), 1);
+        let exported_group = &bundle.groups[0];
+        assert_eq!(exported_group.id, group.id);
+        assert_eq!(exported_group.name, "HK");
+        assert_eq!(exported_group.policy, "min_moving_avg");
+        assert_eq!(exported_group.members.len(), 1);
+        assert_eq!(exported_group.members[0].node_id, "node-1");
+        assert_eq!(exported_group.members[0].weight, 2);
+        assert_eq!(bundle.orchestration, Some(sample_orchestration()));
     }
 
     #[tokio::test]
@@ -751,6 +1116,8 @@ mod tests {
         assert!(imported.ok);
         assert_eq!(imported.subscriptions_imported, 1);
         assert_eq!(imported.nodes_imported, 1);
+        assert_eq!(imported.groups_imported, 1);
+        assert!(imported.orchestration_imported);
         assert!(imported.needs_republish);
 
         let subscription = chaos_store::get_subscription(&state.pool, "sub-1")
@@ -773,6 +1140,24 @@ mod tests {
         assert_eq!(node.address.as_deref(), Some("example.com:443"));
         assert_eq!(node.subscription_id.as_deref(), Some("sub-1"));
         assert_eq!(node.country_code.as_deref(), Some("US"));
+        let groups = chaos_store::list_groups(&state.pool).await.unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].id, "group-1");
+        assert_eq!(groups[0].policy, "min_moving_avg");
+        let members = chaos_store::list_all_group_members(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].node_id, "node-1");
+        assert_eq!(members[0].weight, 2);
+        let draft: OrchestrationDocument = serde_json::from_str(
+            &chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_DRAFT)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(draft, sample_orchestration());
         assert_eq!(
             chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_NEEDS_REPUBLISH)
                 .await
@@ -785,20 +1170,53 @@ mod tests {
         bundle.subscriptions[0].refresh_interval_hours = 24;
         bundle.nodes[0].name = "Renamed".to_string();
         bundle.nodes[0].tag = Some("jp".to_string());
+        bundle.groups[0].name = "Renamed Group".to_string();
+        bundle.groups[0].members[0].weight = 3;
+        bundle.groups[0].members.push(ConfigBundleGroupMember {
+            node_id: "node-2".to_string(),
+            weight: 1,
+            sort_order: 1,
+        });
+        bundle.nodes.push(ConfigBundleNode {
+            id: "node-2".to_string(),
+            name: "Second".to_string(),
+            tag: None,
+            link: "trojan://secret@example.net:443#Second".to_string(),
+            protocol: Some("trojan".to_string()),
+            address: Some("example.net:443".to_string()),
+            subscription_id: Some("sub-1".to_string()),
+            created_at: "2026-01-01T00:00:00+00:00".to_string(),
+            country_code: None,
+        });
         let res = post_bundle(&app, &token, &bundle).await;
         assert_eq!(res.status(), StatusCode::OK);
         let imported: ImportConfigBundleResponse = json_body(res).await;
         assert_eq!(imported.subscriptions_imported, 1);
-        assert_eq!(imported.nodes_imported, 1);
+        assert_eq!(imported.nodes_imported, 2);
+        assert_eq!(imported.groups_imported, 1);
 
         let subscriptions = chaos_store::list_subscriptions(&state.pool).await.unwrap();
         assert_eq!(subscriptions.len(), 1);
         assert_eq!(subscriptions[0].tag.as_deref(), Some("renamed"));
         assert_eq!(subscriptions[0].refresh_interval_hours, 24);
         let nodes = chaos_store::list_nodes(&state.pool).await.unwrap();
-        assert_eq!(nodes.len(), 1);
-        assert_eq!(nodes[0].name, "Renamed");
-        assert_eq!(nodes[0].tag.as_deref(), Some("jp"));
+        assert_eq!(nodes.len(), 2);
+        let first = nodes.iter().find(|node| node.id == "node-1").unwrap();
+        assert_eq!(first.name, "Renamed");
+        assert_eq!(first.tag.as_deref(), Some("jp"));
+        let groups = chaos_store::list_groups(&state.pool).await.unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].name, "Renamed Group");
+        let members = chaos_store::list_all_group_members(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(members.len(), 2);
+        let first_member = members
+            .iter()
+            .find(|member| member.node_id == "node-1")
+            .unwrap();
+        assert_eq!(first_member.weight, 3);
+        assert!(members.iter().any(|member| member.node_id == "node-2"));
     }
 
     #[tokio::test]
@@ -826,6 +1244,34 @@ mod tests {
         bad_schedule.subscriptions[0].refresh_interval_hours = 100_000;
         let mut bad_country = sample_bundle();
         bad_country.nodes[0].country_code = Some("USA".to_string());
+        let mut duplicate_group = sample_bundle();
+        duplicate_group
+            .groups
+            .push(duplicate_group.groups[0].clone());
+        let mut bad_policy = sample_bundle();
+        bad_policy.groups[0].policy = "round_robin".to_string();
+        let mut duplicate_member = sample_bundle();
+        duplicate_member.groups[0]
+            .members
+            .push(duplicate_member.groups[0].members[0].clone());
+        let mut orphan_member = sample_bundle();
+        orphan_member.groups[0].members[0].node_id = "missing".to_string();
+        let mut dangling_orchestration_source = sample_bundle();
+        {
+            let document = dangling_orchestration_source
+                .orchestration
+                .as_mut()
+                .unwrap();
+            let group = document
+                .nodes
+                .iter_mut()
+                .find(|node| node.kind == FlowNodeKind::NodeGroup)
+                .unwrap();
+            group.data.sources[0] = GroupSource::Node {
+                id: "missing".to_string(),
+                weight: 1,
+            };
+        }
 
         for bundle in [
             wrong_format,
@@ -837,12 +1283,69 @@ mod tests {
             bad_link,
             bad_schedule,
             bad_country,
+            duplicate_group,
+            bad_policy,
+            duplicate_member,
+            orphan_member,
+            dangling_orchestration_source,
         ] {
             let res = post_bundle(&app, &token, &bundle).await;
             assert_eq!(res.status(), StatusCode::BAD_REQUEST);
             let body: serde_json::Value = json_body(res).await;
             assert_eq!(body["error"]["code"], "invalid_config_bundle");
         }
+        assert!(chaos_store::list_subscriptions(&state.pool)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(chaos_store::list_nodes(&state.pool)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn bundle_import_accepts_v1_and_leaves_orchestration_untouched() {
+        let (app, state) = test_app().await;
+        let token = issue_token("u1", "admin", &state.jwt_secret).unwrap();
+        chaos_store::set_meta(
+            &state.pool,
+            chaos_store::META_ORCHESTRATION_DRAFT,
+            r#"{"version":5,"nodes":[],"edges":[]}"#,
+        )
+        .await
+        .unwrap();
+        let mut bundle = sample_bundle();
+        bundle.version = 1;
+        bundle.groups.clear();
+        bundle.orchestration = None;
+
+        let res = post_bundle(&app, &token, &bundle).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let imported: ImportConfigBundleResponse = json_body(res).await;
+        assert_eq!(imported.groups_imported, 0);
+        assert!(!imported.orchestration_imported);
+        assert_eq!(
+            chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_DRAFT)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(r#"{"version":5,"nodes":[],"edges":[]}"#)
+        );
+    }
+
+    #[tokio::test]
+    async fn bundle_import_rejects_a_group_name_collision() {
+        let (app, state) = test_app().await;
+        let token = issue_token("u1", "admin", &state.jwt_secret).unwrap();
+        chaos_store::insert_group(&state.pool, "hk", "min_moving_avg", None, 0)
+            .await
+            .unwrap();
+
+        let res = post_bundle(&app, &token, &sample_bundle()).await;
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = json_body(res).await;
+        assert_eq!(body["error"]["code"], "invalid_config_bundle");
         assert!(chaos_store::list_subscriptions(&state.pool)
             .await
             .unwrap()

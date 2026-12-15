@@ -305,9 +305,13 @@
 			if (
 				!raw ||
 				raw.format !== 'chaos-config' ||
-				raw.version !== 1 ||
+				(raw.version !== 1 && raw.version !== 2) ||
 				!Array.isArray(raw.subscriptions) ||
-				!Array.isArray(raw.nodes)
+				!Array.isArray(raw.nodes) ||
+				(raw.groups !== undefined && !Array.isArray(raw.groups)) ||
+				(raw.orchestration !== undefined &&
+					raw.orchestration !== null &&
+					typeof raw.orchestration !== 'object')
 			) {
 				toast.error({ title: t('settings.configImportInvalid') });
 				return;
@@ -326,7 +330,8 @@
 			toast.success({
 				title: t('settings.configImported', {
 					subscriptions: result.subscriptions_imported,
-					nodes: result.nodes_imported
+					nodes: result.nodes_imported,
+					groups: result.groups_imported
 				})
 			});
 			if (result.needs_republish) {
@@ -573,7 +578,11 @@
 	description={t('settings.configImportConfirmDescription', {
 		name: pendingImport?.name ?? '',
 		subscriptions: pendingImport?.bundle.subscriptions.length ?? 0,
-		nodes: pendingImport?.bundle.nodes.length ?? 0
+		nodes: pendingImport?.bundle.nodes.length ?? 0,
+		groups: pendingImport?.bundle.groups?.length ?? 0,
+		orchestration: pendingImport?.bundle.orchestration
+			? t('settings.configOrchestrationIncluded')
+			: t('settings.configOrchestrationNotIncluded')
 	})}
 	confirmLabel={t('settings.configImport')}
 	cancelLabel={t('common.cancel')}

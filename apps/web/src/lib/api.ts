@@ -287,6 +287,22 @@ export type ConfigBundleNode = {
 	country_code: string | null;
 };
 
+export type ConfigBundleGroupMember = {
+	node_id: string;
+	weight: number;
+	sort_order: number;
+};
+
+export type ConfigBundleGroup = {
+	id: string;
+	name: string;
+	policy: string;
+	filter_tag: string | null;
+	sort_order: number;
+	created_at: string;
+	members: ConfigBundleGroupMember[];
+};
+
 export type ConfigBundle = {
 	format: ConfigBundleFormat;
 	version: number;
@@ -294,12 +310,16 @@ export type ConfigBundle = {
 	app_version?: string | null;
 	subscriptions: ConfigBundleSubscription[];
 	nodes: ConfigBundleNode[];
+	groups?: ConfigBundleGroup[];
+	orchestration?: OrchestrationDocument | null;
 };
 
 export type ImportConfigBundleResult = {
 	ok: boolean;
 	subscriptions_imported: number;
 	nodes_imported: number;
+	groups_imported: number;
+	orchestration_imported: boolean;
 	needs_republish: boolean;
 };
 
