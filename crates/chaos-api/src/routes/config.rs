@@ -1093,8 +1093,12 @@ mod tests {
             Some(subscription.id.as_str())
         );
         assert_eq!(exported_node.country_code.as_deref(), Some("HK"));
-        assert_eq!(bundle.groups.len(), 1);
-        let exported_group = &bundle.groups[0];
+        assert_eq!(bundle.groups.len(), 2);
+        let exported_group = bundle
+            .groups
+            .iter()
+            .find(|item| item.id == group.id)
+            .expect("exported group");
         assert_eq!(exported_group.id, group.id);
         assert_eq!(exported_group.name, "HK");
         assert_eq!(exported_group.policy, "min_moving_avg");
@@ -1144,9 +1148,12 @@ mod tests {
         assert_eq!(node.subscription_id.as_deref(), Some("sub-1"));
         assert_eq!(node.country_code.as_deref(), Some("US"));
         let groups = chaos_store::list_groups(&state.pool).await.unwrap();
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].id, "group-1");
-        assert_eq!(groups[0].policy, "min_moving_avg");
+        assert_eq!(groups.len(), 2);
+        let imported_group = groups
+            .iter()
+            .find(|item| item.id == "group-1")
+            .expect("imported group");
+        assert_eq!(imported_group.policy, "min_moving_avg");
         let members = chaos_store::list_all_group_members(&state.pool)
             .await
             .unwrap();
@@ -1208,8 +1215,12 @@ mod tests {
         assert_eq!(first.name, "Renamed");
         assert_eq!(first.tag.as_deref(), Some("jp"));
         let groups = chaos_store::list_groups(&state.pool).await.unwrap();
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].name, "Renamed Group");
+        assert_eq!(groups.len(), 2);
+        let imported_group = groups
+            .iter()
+            .find(|item| item.id == "group-1")
+            .expect("imported group");
+        assert_eq!(imported_group.name, "Renamed Group");
         let members = chaos_store::list_all_group_members(&state.pool)
             .await
             .unwrap();
