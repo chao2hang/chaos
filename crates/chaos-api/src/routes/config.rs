@@ -416,10 +416,9 @@ fn validate_config_bundle(
         }
         let document = normalize_document(document);
         check_document_limits(&document, locale).map_err(|_| invalid_bundle(locale))?;
-        let report = document.validate();
-        if !report.valid || !report.dae_compatible {
-            return Err(invalid_bundle(locale));
-        }
+        // The orchestration is imported as a draft. Drafts may be incomplete or
+        // fail publish-time validation (the editor saves them for later), so only
+        // the structural limits above apply; publishing validates them again.
         bundle.orchestration = Some(document);
     }
 
@@ -565,7 +564,7 @@ async fn import_config_bundle(
     body: Bytes,
 ) -> Result<Json<ImportConfigBundleResponse>, ApiError> {
     let raw: ConfigBundle = serde_json::from_slice(&body).map_err(|_| invalid_bundle(locale))?;
-    let bundle = validate_config_bundle(raw, locale)?;
+    let mut bundle = validate_config_bundle(raw, locale)?;
 
     let _runtime_guard = state.runtime_lock.lock().await;
     if state.database_replaced() {
@@ -612,10 +611,49 @@ async fn import_config_bundle(
         {
             return Err(invalid_bundle(locale));
         }
+    }
+
+    // Group identifiers are local to an installation, while group names are the
+    // portable identity: every install seeds its own `proxy` group with a fresh
+    // UUID. Resolve an imported group to the existing row when the names match,
+    // and rewrite orchestration references to the resolved identifier.
+    let existing_id_by_name: HashMap<String, String> = existing_groups
+        .iter()
+        .filter_map(|(id, name)| {
+            chaos_core::config_render::normalized_dae_identifier(name)
+                .map(|name| (name.to_ascii_lowercase(), id.clone()))
+        })
+        .collect();
+    let mut group_id_map: HashMap<String, String> = HashMap::new();
+    let mut target_group_ids: HashSet<String> = HashSet::new();
+    for group in &bundle.groups {
+        let normalized = chaos_core::config_render::normalized_dae_identifier(&group.name)
+            .ok_or_else(|| invalid_bundle(locale))?
+            .to_ascii_lowercase();
+        let by_id = existing_groups.iter().any(|(id, _)| id == &group.id);
+        let target_id = if by_id {
+            if let Some(existing_id) = existing_id_by_name.get(&normalized) {
+                if existing_id != &group.id {
+                    return Err(invalid_bundle(locale));
+                }
+            }
+            group.id.clone()
+        } else if let Some(existing_id) = existing_id_by_name.get(&normalized) {
+            existing_id.clone()
+        } else {
+            group.id.clone()
+        };
+        if !target_group_ids.insert(target_id.clone()) {
+            return Err(invalid_bundle(locale));
+        }
+        group_id_map.insert(group.id.clone(), target_id);
+    }
+    // A rename must not collide with a group that this bundle is not updating.
+    for group in &bundle.groups {
         let normalized = chaos_core::config_render::normalized_dae_identifier(&group.name)
             .ok_or_else(|| invalid_bundle(locale))?;
         if existing_groups.iter().any(|(id, name)| {
-            id != &group.id
+            !target_group_ids.contains(id)
                 && chaos_core::config_render::normalized_dae_identifier(name)
                     .is_some_and(|name| name.eq_ignore_ascii_case(&normalized))
         }) {
@@ -623,9 +661,17 @@ async fn import_config_bundle(
         }
     }
     let mut known_group_ids: HashSet<String> =
-        existing_groups.into_iter().map(|(id, _)| id).collect();
+        existing_groups.iter().map(|(id, _)| id.clone()).collect();
     for group in &bundle.groups {
-        known_group_ids.insert(group.id.clone());
+        known_group_ids.insert(
+            group_id_map
+                .get(&group.id)
+                .cloned()
+                .unwrap_or_else(|| group.id.clone()),
+        );
+    }
+    if let Some(document) = bundle.orchestration.as_mut() {
+        remap_group_ids(document, &group_id_map);
     }
     if let Some(document) = &bundle.orchestration {
         if !orchestration_references_exist(
@@ -704,6 +750,10 @@ async fn import_config_bundle(
     }
 
     for group in &bundle.groups {
+        let target_id = group_id_map
+            .get(&group.id)
+            .cloned()
+            .unwrap_or_else(|| group.id.clone());
         sqlx::query(
             r#"
             INSERT INTO groups (id, name, policy, filter_tag, sort_order, created_at)
@@ -715,7 +765,7 @@ async fn import_config_bundle(
                 sort_order = excluded.sort_order
             "#,
         )
-        .bind(&group.id)
+        .bind(&target_id)
         .bind(&group.name)
         .bind(&group.policy)
         .bind(&group.filter_tag)
@@ -724,7 +774,7 @@ async fn import_config_bundle(
         .execute(&mut *tx)
         .await?;
         sqlx::query("DELETE FROM group_members WHERE group_id = ?")
-            .bind(&group.id)
+            .bind(&target_id)
             .execute(&mut *tx)
             .await?;
         for member in &group.members {
@@ -732,7 +782,7 @@ async fn import_config_bundle(
                 "INSERT INTO group_members (group_id, node_id, weight, sort_order)
                  VALUES (?1, ?2, ?3, ?4)",
             )
-            .bind(&group.id)
+            .bind(&target_id)
             .bind(&member.node_id)
             .bind(member.weight)
             .bind(member.sort_order)
@@ -786,6 +836,41 @@ async fn import_config_bundle(
         orchestration_imported,
         needs_republish,
     }))
+}
+
+fn remap_group_ids(document: &mut OrchestrationDocument, mapping: &HashMap<String, String>) {
+    if mapping.is_empty() {
+        return;
+    }
+    let canvas_group_ids: HashSet<String> = document
+        .nodes
+        .iter()
+        .filter(|node| node.kind == FlowNodeKind::NodeGroup)
+        .map(|node| node.id.clone())
+        .collect();
+    for node in &mut document.nodes {
+        if node.kind == FlowNodeKind::NodeGroup {
+            if let Some(runtime_id) = node.data.runtime_group_id.as_mut() {
+                if let Some(mapped) = mapping.get(runtime_id) {
+                    *runtime_id = mapped.clone();
+                }
+            }
+        }
+        for source in node
+            .data
+            .sources
+            .iter_mut()
+            .chain(node.data.hops.iter_mut())
+        {
+            if let GroupSource::Group { id, .. } = source {
+                if !canvas_group_ids.contains(id) {
+                    if let Some(mapped) = mapping.get(id) {
+                        *id = mapped.clone();
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn orchestration_references_exist(
@@ -1348,25 +1433,106 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bundle_import_rejects_a_group_name_collision() {
+    async fn bundle_import_accepts_an_incomplete_orchestration_draft() {
         let (app, state) = test_app().await;
         let token = issue_token("u1", "admin", &state.jwt_secret).unwrap();
-        chaos_store::insert_group(&state.pool, "hk", "min_moving_avg", None, 0)
+        let mut bundle = sample_bundle();
+        let mut document = sample_orchestration();
+        document
+            .nodes
+            .retain(|node| node.kind != FlowNodeKind::Start);
+        assert!(!document.validate().valid);
+        bundle.orchestration = Some(document);
+
+        let res = post_bundle(&app, &token, &bundle).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let imported: ImportConfigBundleResponse = json_body(res).await;
+        assert!(imported.orchestration_imported);
+        let stored: OrchestrationDocument = serde_json::from_str(
+            &chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_DRAFT)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(stored
+            .nodes
+            .iter()
+            .all(|node| node.kind != FlowNodeKind::Start));
+    }
+
+    #[tokio::test]
+    async fn bundle_import_merges_groups_that_match_by_name() {
+        let (app, state) = test_app().await;
+        let token = issue_token("u1", "admin", &state.jwt_secret).unwrap();
+        let existing = chaos_store::insert_group(&state.pool, "HK", "min_moving_avg", None, 0)
             .await
             .unwrap();
+        let mut bundle = sample_bundle();
+        bundle.orchestration = Some({
+            let mut document = sample_orchestration();
+            let group = document
+                .nodes
+                .iter_mut()
+                .find(|node| node.kind == FlowNodeKind::NodeGroup)
+                .expect("default orchestration has a group");
+            group.data.runtime_group_id = Some("group-1".to_string());
+            document
+        });
+
+        let res = post_bundle(&app, &token, &bundle).await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let groups = chaos_store::list_groups(&state.pool).await.unwrap();
+        assert_eq!(groups.len(), 2);
+        assert!(groups.iter().all(|group| group.id != "group-1"));
+        let merged = groups
+            .iter()
+            .find(|group| group.id == existing.id)
+            .expect("existing group is updated in place");
+        assert_eq!(merged.name, "HK");
+        let members = chaos_store::list_all_group_members(&state.pool)
+            .await
+            .unwrap();
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].group_id, existing.id);
+        assert_eq!(members[0].node_id, "node-1");
+        let draft: OrchestrationDocument = serde_json::from_str(
+            &chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_DRAFT)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
+        let group = draft
+            .nodes
+            .iter()
+            .find(|node| node.kind == FlowNodeKind::NodeGroup)
+            .unwrap();
+        assert_eq!(
+            group.data.runtime_group_id.as_deref(),
+            Some(existing.id.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn bundle_import_rejects_group_renames_that_collide() {
+        let (app, state) = test_app().await;
+        let token = issue_token("u1", "admin", &state.jwt_secret).unwrap();
+        chaos_store::insert_group(&state.pool, "HK", "min_moving_avg", None, 0)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO groups (id, name, policy, filter_tag, sort_order, created_at)
+             VALUES ('group-1', 'Other', 'min_moving_avg', NULL, 0, '2026-01-01T00:00:00Z')",
+        )
+        .execute(&state.pool)
+        .await
+        .unwrap();
 
         let res = post_bundle(&app, &token, &sample_bundle()).await;
         assert_eq!(res.status(), StatusCode::BAD_REQUEST);
         let body: serde_json::Value = json_body(res).await;
         assert_eq!(body["error"]["code"], "invalid_config_bundle");
-        assert!(chaos_store::list_subscriptions(&state.pool)
-            .await
-            .unwrap()
-            .is_empty());
-        assert!(chaos_store::list_nodes(&state.pool)
-            .await
-            .unwrap()
-            .is_empty());
     }
 
     #[tokio::test]
