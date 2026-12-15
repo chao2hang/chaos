@@ -210,11 +210,74 @@ mod tests {
     /// parity is a hard requirement, not a style preference.
     #[test]
     fn catalogs_have_identical_keys() {
-        for key in EN.keys() {
-            assert!(ZH_CN.contains_key(key), "zh-CN missing {key}");
+        // Same flattening the runtime uses, so the key set under test is
+        // exactly what `t()` serves.
+        let en = load_flat(EN_JSON);
+        let zh = load_flat(ZH_CN_JSON);
+
+        // An empty embed would pass parity vacuously.
+        assert!(!en.is_empty(), "en.json flattened to 0 keys");
+        assert!(!zh.is_empty(), "zh-CN.json flattened to 0 keys");
+
+        let missing_in_zh = key_diff(&en, &zh);
+        let missing_in_en = key_diff(&zh, &en);
+        assert!(
+            missing_in_zh.is_empty(),
+            "{}",
+            listing("missing in zh-CN", &missing_in_zh)
+        );
+        assert!(
+            missing_in_en.is_empty(),
+            "{}",
+            listing("missing in en", &missing_in_en)
+        );
+
+        // `t()` returns a stored "" verbatim with no fallback, so an empty
+        // placeholder blanks the string in the UI and API error bodies.
+        let empty_en = empty_values(&en);
+        let empty_zh = empty_values(&zh);
+        assert!(
+            empty_en.is_empty(),
+            "{}",
+            listing("empty values in en", &empty_en)
+        );
+        assert!(
+            empty_zh.is_empty(),
+            "{}",
+            listing("empty values in zh-CN", &empty_zh)
+        );
+    }
+
+    /// Keys present in `a` but not `b`, sorted so failures read as a diff.
+    fn key_diff<'a>(a: &'a HashMap<String, String>, b: &HashMap<String, String>) -> Vec<&'a str> {
+        let mut keys: Vec<&'a str> = a
+            .keys()
+            .filter(|k| !b.contains_key(*k))
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// Keys whose message is the empty string.
+    fn empty_values(catalog: &HashMap<String, String>) -> Vec<&str> {
+        let mut keys: Vec<&str> = catalog
+            .iter()
+            .filter(|(_, v)| v.is_empty())
+            .map(|(k, _)| k.as_str())
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// `"<label> (<total>): k1, k2, ..."` — count is the full total, the list
+    /// is capped so a large drift stays readable.
+    fn listing(label: &str, keys: &[&str]) -> String {
+        let mut msg = format!("{label} ({}): ", keys.len());
+        msg.push_str(&keys.iter().take(20).copied().collect::<Vec<_>>().join(", "));
+        if keys.len() > 20 {
+            msg.push_str(", ...");
         }
-        for key in ZH_CN.keys() {
-            assert!(EN.contains_key(key), "en missing {key}");
-        }
+        msg
     }
 }
