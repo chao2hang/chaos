@@ -28,6 +28,10 @@ pub struct AppState {
     /// so rendering `config.dae` from it would push the pre-restore graph onto the
     /// restored data plane. Only a restart reconnects the pool.
     db_replaced: Arc<AtomicBool>,
+    /// Compiled in-memory static DNS host records served on `dns_hosts_addr`.
+    pub dns_hosts: crate::dns_server::SharedDnsHosts,
+    /// Listen address (`host:port`) of the embedded local DNS hosts responder.
+    pub dns_hosts_addr: String,
 }
 
 impl AppState {
@@ -40,6 +44,8 @@ impl AppState {
             update_lock: Arc::new(Mutex::new(())),
             subscription_refreshes: Arc::default(),
             db_replaced: Arc::new(AtomicBool::new(false)),
+            dns_hosts: Arc::new(tokio::sync::RwLock::new(Vec::new())),
+            dns_hosts_addr: crate::dns_server::resolve_dns_hosts_addr(),
         }
     }
 

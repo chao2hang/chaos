@@ -885,10 +885,18 @@ export type DnsRuleDto = {
 	enabled: boolean;
 };
 
+export type DnsHostDto = {
+	pattern: string;
+	ip: string;
+	ttl: number;
+	enabled: boolean;
+};
+
 export type DnsDocument = {
 	upstreams: DnsUpstreamDto[];
 	rules: DnsRuleDto[];
 	fallback: string;
+	hosts?: DnsHostDto[];
 };
 
 export function listGroups() {

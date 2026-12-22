@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
-use crate::models::{now_rfc3339, DnsRule, DnsUpstream, Group, GroupMember, RoutingRule};
+use crate::models::{now_rfc3339, DnsHost, DnsRule, DnsUpstream, Group, GroupMember, RoutingRule};
 
 pub const META_ROUTING_FALLBACK: &str = "routing.fallback";
 pub const META_DNS_FALLBACK: &str = "dns.fallback";
@@ -655,6 +655,55 @@ pub async fn replace_dns(
     .context("set dns fallback")?;
     tx.commit().await.context("commit dns replace")?;
     Ok((up_out, rule_out))
+}
+
+pub async fn list_dns_hosts(pool: &SqlitePool) -> Result<Vec<DnsHost>> {
+    sqlx::query_as::<_, DnsHost>(
+        "SELECT id, pattern, ip, ttl, sort_order, enabled
+         FROM dns_hosts ORDER BY sort_order ASC, id ASC",
+    )
+    .fetch_all(pool)
+    .await
+    .context("list_dns_hosts")
+}
+
+pub async fn replace_dns_hosts(
+    pool: &SqlitePool,
+    hosts: &[(String, String, i64, i64, bool)],
+) -> Result<Vec<DnsHost>> {
+    let mut tx = pool.begin().await.context("begin dns_hosts replace")?;
+    sqlx::query("DELETE FROM dns_hosts")
+        .execute(&mut *tx)
+        .await?;
+
+    let mut out = Vec::with_capacity(hosts.len());
+    for (pattern, ip, ttl, sort_order, enabled) in hosts {
+        let id = Uuid::new_v4().to_string();
+        let en = if *enabled { 1i64 } else { 0 };
+        sqlx::query(
+            "INSERT INTO dns_hosts (id, pattern, ip, ttl, sort_order, enabled)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&id)
+        .bind(pattern)
+        .bind(ip)
+        .bind(ttl)
+        .bind(sort_order)
+        .bind(en)
+        .execute(&mut *tx)
+        .await
+        .context("insert dns host")?;
+        out.push(DnsHost {
+            id,
+            pattern: pattern.clone(),
+            ip: ip.clone(),
+            ttl: *ttl,
+            sort_order: *sort_order,
+            enabled: en,
+        });
+    }
+    tx.commit().await.context("commit dns_hosts replace")?;
+    Ok(out)
 }
 
 /// Seed default groups/routing/dns when tables are empty (fresh install or after migration).

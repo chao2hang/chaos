@@ -142,6 +142,14 @@ pub struct DnsRuleForConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsHostForConfig {
+    pub pattern: String,
+    pub ip: String,
+    pub ttl: u32,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigPlane {
     pub groups: Vec<GroupForConfig>,
     pub routing_rules: Vec<RoutingRuleForConfig>,
@@ -149,6 +157,9 @@ pub struct ConfigPlane {
     pub dns_upstreams: Vec<DnsUpstreamForConfig>,
     pub dns_rules: Vec<DnsRuleForConfig>,
     pub dns_fallback: String,
+    pub dns_hosts: Vec<DnsHostForConfig>,
+    /// Listen address (`host:port`) of the embedded local DNS hosts responder.
+    pub dns_hosts_addr: Option<String>,
 }
 
 impl Default for ConfigPlane {
@@ -178,6 +189,8 @@ impl Default for ConfigPlane {
             ],
             dns_rules: vec![],
             dns_fallback: "alidns".into(),
+            dns_hosts: vec![],
+            dns_hosts_addr: None,
         }
     }
 }
@@ -231,6 +244,19 @@ pub fn render_dae_config_with_network(
     out.push_str("}\n\n");
 
     // DNS section
+    let active_host_exprs: Vec<String> = plane
+        .dns_hosts
+        .iter()
+        .filter(|h| h.enabled && !h.pattern.trim().is_empty())
+        .filter_map(|h| crate::dns_hosts::pattern_to_dae_expression(&h.pattern))
+        .collect();
+    let hosts_upstream = crate::dns_hosts::CHAOS_HOSTS_UPSTREAM_NAME;
+    let has_hosts_upstream = plane
+        .dns_upstreams
+        .iter()
+        .filter_map(|u| normalized_dae_identifier(&u.name))
+        .any(|name| name.eq_ignore_ascii_case(hosts_upstream));
+
     out.push_str("dns {\n  upstream {\n");
 
     for u in &plane.dns_upstreams {
@@ -243,12 +269,36 @@ pub fn render_dae_config_with_network(
         out.push_str(&escape_single_quotes(&u.address));
         out.push_str("'\n");
     }
+    if !active_host_exprs.is_empty() && !has_hosts_upstream {
+        let addr = plane
+            .dns_hosts_addr
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(crate::dns_hosts::DEFAULT_DNS_HOSTS_ADDR);
+        out.push_str("    ");
+        out.push_str(hosts_upstream);
+        out.push_str(": 'udp://");
+        out.push_str(&escape_single_quotes(addr));
+        out.push_str("'\n");
+    }
 
     out.push_str(
         "  }\n\
          \x20\x20routing {\n\
          \x20\x20\x20\x20request {\n",
     );
+    let mut emitted_host_exprs = std::collections::HashSet::new();
+    for expr in &active_host_exprs {
+        if !emitted_host_exprs.insert(expr.as_str()) {
+            continue;
+        }
+        out.push_str("      ");
+        out.push_str(expr);
+        out.push_str(" -> ");
+        out.push_str(hosts_upstream);
+        out.push('\n');
+    }
     for r in plane.dns_rules.iter().filter(|r| r.enabled) {
         if r.expression.trim().is_empty() {
             continue;
@@ -1079,6 +1129,8 @@ mod tests {
                 enabled: true,
             }],
             dns_fallback: "cloudflare".into(),
+            dns_hosts: vec![],
+            dns_hosts_addr: None,
         };
         let s = render_dae_config(&nodes, &plane);
         assert!(s.contains("home {"));
@@ -1123,11 +1175,52 @@ mod tests {
                 enabled: true,
             }],
             dns_fallback: "cloud-flare".into(),
+            dns_hosts: vec![],
+            dns_hosts_addr: None,
         };
         let rendered = render_dae_config(&[], &plane);
         assert!(rendered.contains("cloud_flare: 'udp://1.1.1.1:53 injected'"));
         assert!(rendered.contains("qname(example.com) -> cloud_flare"));
         assert!(rendered.contains("fallback: cloud_flare"));
+    }
+
+    #[test]
+    fn renders_dns_hosts_upstream_and_rules() {
+        let plane = ConfigPlane {
+            dns_hosts: vec![
+                DnsHostForConfig {
+                    pattern: "nas.local".into(),
+                    ip: "192.168.1.10".into(),
+                    ttl: 60,
+                    enabled: true,
+                },
+                DnsHostForConfig {
+                    pattern: "*.home.lan".into(),
+                    ip: "192.168.1.20".into(),
+                    ttl: 60,
+                    enabled: true,
+                },
+                DnsHostForConfig {
+                    pattern: "suffix:lab.lan".into(),
+                    ip: "192.168.1.30".into(),
+                    ttl: 60,
+                    enabled: true,
+                },
+                DnsHostForConfig {
+                    pattern: "off.local".into(),
+                    ip: "192.168.1.40".into(),
+                    ttl: 60,
+                    enabled: false,
+                },
+            ],
+            ..ConfigPlane::default()
+        };
+        let rendered = render_dae_config(&[], &plane);
+        assert!(rendered.contains("chaos_hosts: 'udp://127.0.0.1:5353'"));
+        assert!(rendered.contains("qname(full: nas.local) -> chaos_hosts"));
+        assert!(rendered.contains("qname(suffix: home.lan) && !qname(full: home.lan) -> chaos_hosts"));
+        assert!(rendered.contains("qname(suffix: lab.lan) -> chaos_hosts"));
+        assert!(!rendered.contains("off.local"));
     }
 
     #[test]

@@ -10,7 +10,8 @@ use axum::response::sse::{Event, Sse};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chaos_core::config_render::{
-    render_dae_config_with_network, ConfigPlane, DnsRuleForConfig, DnsUpstreamForConfig,
+    render_dae_config_with_network, ConfigPlane, DnsHostForConfig, DnsRuleForConfig,
+    DnsUpstreamForConfig,
     GroupForConfig, GroupMemberForConfig, NodeForConfig, RoutingRuleForConfig,
 };
 use chaos_core::orchestration::{CompiledRouting, OrchestrationDocument};
@@ -928,6 +929,7 @@ pub(crate) async fn load_config_plane(
         load_published_or_legacy_routing(state, locale).await?;
     let dns_upstreams = chaos_store::list_dns_upstreams(&state.pool).await?;
     let dns_rules = chaos_store::list_dns_rules(&state.pool).await?;
+    let dns_hosts = chaos_store::list_dns_hosts(&state.pool).await?;
     let dns_fallback = chaos_store::get_meta(&state.pool, chaos_store::META_DNS_FALLBACK)
         .await?
         .unwrap_or_else(|| "alidns".into());
@@ -952,6 +954,16 @@ pub(crate) async fn load_config_plane(
             })
             .collect(),
         dns_fallback,
+        dns_hosts: dns_hosts
+            .into_iter()
+            .map(|h| DnsHostForConfig {
+                pattern: h.pattern,
+                ip: h.ip,
+                ttl: h.ttl.clamp(1, chaos_core::dns_hosts::MAX_DNS_HOST_TTL as i64) as u32,
+                enabled: h.enabled != 0,
+            })
+            .collect(),
+        dns_hosts_addr: Some(state.dns_hosts_addr.clone()),
     })
 }
 

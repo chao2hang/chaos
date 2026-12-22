@@ -8,6 +8,7 @@ compile_error!(
 
 pub mod config_parse;
 pub mod config_render;
+pub mod dns_hosts;
 pub mod geoip;
 pub mod latency;
 pub mod link;

@@ -7,6 +7,7 @@ import {
 			putDns,
 			ApiClientError,
 			isSessionRedirectPending,
+			type DnsHostDto,
 			type RoutingRuleDto
 		} from '$lib/api';
 		import { interceptDirtyNavigation } from '$lib/dirtyNavigation.svelte';
@@ -18,6 +19,7 @@ import {
 	import LoadingState from '$lib/components/ui/LoadingState.svelte';
 	import PageHeader from '$lib/components/ui/PageHeader.svelte';
 	import Section from '$lib/components/ui/Section.svelte';
+	import DnsHostEditor from '$lib/components/features/DnsHostEditor.svelte';
 	import NamedEndpointEditor, {
 		type NamedEndpoint
 	} from '$lib/components/features/NamedEndpointEditor.svelte';
@@ -26,6 +28,7 @@ import {
 
 	let upstreams = $state<NamedEndpoint[]>([]);
 	let rules = $state<RoutingRuleDto[]>([]);
+	let hosts = $state<DnsHostDto[]>([]);
 	let fallback = $state('alidns');
 	let loaded = $state(false);
 	let busy = $state(false);
@@ -33,7 +36,7 @@ import {
 	let confirmReload = $state(false);
 
 	function snapshot() {
-		return JSON.stringify({ upstreams, rules, fallback });
+		return JSON.stringify({ upstreams, rules, hosts, fallback });
 	}
 
 	async function load() {
@@ -48,6 +51,12 @@ import {
 				expression: rule.expression,
 				outbound: rule.upstream,
 				enabled: rule.enabled
+			}));
+			hosts = (document.hosts ?? []).map((host) => ({
+				pattern: host.pattern,
+				ip: host.ip,
+				ttl: host.ttl,
+				enabled: host.enabled
 			}));
 			fallback = document.fallback;
 			savedSnapshot = snapshot();
@@ -114,6 +123,10 @@ beforeNavigate(({ cancel, to }) => {
 			toast.error({ title: t('dns.invalidRule') });
 			return;
 		}
+		if (hosts.some((host) => host.enabled && (!host.pattern.trim() || !host.ip.trim()))) {
+			toast.error({ title: t('dns.invalidHost') });
+			return;
+		}
 
 		busy = true;
 		try {
@@ -127,6 +140,12 @@ beforeNavigate(({ cancel, to }) => {
 					upstream: rule.outbound.trim(),
 					enabled: rule.enabled
 				})),
+				hosts: hosts.map((host) => ({
+					pattern: host.pattern.trim(),
+					ip: host.ip.trim(),
+					ttl: host.ttl > 0 ? Math.min(host.ttl, 86400) : 60,
+					enabled: host.enabled
+				})),
 				fallback: fallback.trim()
 			});
 			upstreams = document.upstreams.map((upstream) => ({ name: upstream.name, value: upstream.address }));
@@ -134,6 +153,12 @@ beforeNavigate(({ cancel, to }) => {
 				expression: rule.expression,
 				outbound: rule.upstream,
 				enabled: rule.enabled
+			}));
+			hosts = (document.hosts ?? []).map((host) => ({
+				pattern: host.pattern,
+				ip: host.ip,
+				ttl: host.ttl,
+				enabled: host.enabled
 			}));
 			fallback = document.fallback;
 savedSnapshot = snapshot();
@@ -204,6 +229,10 @@ savedSnapshot = snapshot();
 					</select>
 				</Field>
 			</div>
+		</Section>
+
+		<Section title={t('dns.hosts')} description={t('dns.hostsDescription')} count={hosts.length}>
+			<DnsHostEditor bind:hosts {busy} />
 		</Section>
 
 		<Section title={t('dns.rules')} description={t('dns.rulesDescription')} count={rules.length}>

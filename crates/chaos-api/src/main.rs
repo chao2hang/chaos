@@ -7,6 +7,7 @@ compile_error!(
 );
 
 mod auth;
+mod dns_server;
 mod error;
 mod health;
 mod http;
@@ -107,6 +108,14 @@ async fn main() -> anyhow::Result<()> {
     auth::warm_password_verifier();
     let state = AppState::new(pool, jwt_secret);
     routes::orchestration::recover_pending_publication(&state).await?;
+    // Seed the embedded local DNS hosts responder before autostarting dae.
+    {
+        let host_rows = chaos_store::list_dns_hosts(&state.pool).await?;
+        let compiled = dns_server::records_from_rows(&host_rows);
+        *state.dns_hosts.write().await = compiled;
+        dns_server::spawn_dns_hosts_server(state.dns_hosts_addr.clone(), state.dns_hosts.clone())
+            .await;
+    }
     // dae FATALs at startup when routing rules reference geoip()/geosite() and
     // the datasets are absent; make sure they exist before autostarting dae.
     routes::runtime::ensure_geo_datasets().await;

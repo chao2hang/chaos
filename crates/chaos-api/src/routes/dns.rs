@@ -24,8 +24,22 @@ pub struct DnsRuleDto {
     pub enabled: bool,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DnsHostDto {
+    pub pattern: String,
+    pub ip: String,
+    #[serde(default = "default_host_ttl")]
+    pub ttl: u32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
 fn default_true() -> bool {
     true
+}
+
+fn default_host_ttl() -> u32 {
+    chaos_core::dns_hosts::DEFAULT_DNS_HOST_TTL
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -33,6 +47,8 @@ pub struct DnsDocument {
     pub upstreams: Vec<DnsUpstreamDto>,
     pub rules: Vec<DnsRuleDto>,
     pub fallback: String,
+    #[serde(default)]
+    pub hosts: Option<Vec<DnsHostDto>>,
 }
 
 pub fn dns_router() -> Router<AppState> {
@@ -46,6 +62,7 @@ async fn get_dns(
     let _runtime_guard = state.runtime_lock.lock().await;
     let upstreams = chaos_store::list_dns_upstreams(&state.pool).await?;
     let rules = chaos_store::list_dns_rules(&state.pool).await?;
+    let hosts = chaos_store::list_dns_hosts(&state.pool).await?;
     let fallback = chaos_store::get_meta(&state.pool, chaos_store::META_DNS_FALLBACK)
         .await?
         .unwrap_or_else(|| "alidns".into());
@@ -66,6 +83,17 @@ async fn get_dns(
             })
             .collect(),
         fallback,
+        hosts: Some(
+            hosts
+                .into_iter()
+                .map(|h| DnsHostDto {
+                    pattern: h.pattern,
+                    ip: h.ip,
+                    ttl: h.ttl.clamp(1, chaos_core::dns_hosts::MAX_DNS_HOST_TTL as i64) as u32,
+                    enabled: h.enabled != 0,
+                })
+                .collect(),
+        ),
     }))
 }
 
@@ -92,6 +120,9 @@ async fn put_dns(
         let name = chaos_core::config_render::normalized_dae_identifier(raw_name)
             .ok_or_else(|| ApiError::bad_request("invalid_request", locale))?;
         let key = name.to_ascii_lowercase();
+        if key == chaos_core::dns_hosts::CHAOS_HOSTS_UPSTREAM_NAME {
+            return Err(ApiError::bad_request("invalid_request", locale));
+        }
         if upstream_names.insert(key, name.clone()).is_some() {
             return Err(ApiError::conflict("invalid_request", locale));
         }
@@ -135,8 +166,40 @@ async fn put_dns(
         }
         rules.push((expression.to_string(), upstream, index as i64, rule.enabled));
     }
+    let validated_hosts = match body.hosts {
+        Some(host_dtos) => {
+            let mut parsed = Vec::with_capacity(host_dtos.len());
+            for (index, host) in host_dtos.into_iter().enumerate() {
+                let pattern = chaos_core::dns_hosts::normalize_host_pattern(&host.pattern)
+                    .ok_or_else(|| ApiError::bad_request("invalid_request", locale))?;
+                let ip: std::net::IpAddr = host
+                    .ip
+                    .trim()
+                    .parse()
+                    .map_err(|_| ApiError::bad_request("invalid_request", locale))?;
+                let ttl = if host.ttl == 0 {
+                    chaos_core::dns_hosts::DEFAULT_DNS_HOST_TTL
+                } else {
+                    host.ttl.min(chaos_core::dns_hosts::MAX_DNS_HOST_TTL)
+                };
+                parsed.push((pattern, ip.to_string(), ttl as i64, index as i64, host.enabled));
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+
     let (saved_ups, saved_rules) =
         chaos_store::replace_dns(&state.pool, &ups, &rules, &fallback).await?;
+    let saved_hosts = match validated_hosts {
+        Some(host_rows) => {
+            let saved = chaos_store::replace_dns_hosts(&state.pool, &host_rows).await?;
+            let compiled = crate::dns_server::records_from_rows(&saved);
+            *state.dns_hosts.write().await = compiled;
+            saved
+        }
+        None => chaos_store::list_dns_hosts(&state.pool).await?,
+    };
     Ok(Json(DnsDocument {
         upstreams: saved_ups
             .into_iter()
@@ -154,6 +217,17 @@ async fn put_dns(
             })
             .collect(),
         fallback,
+        hosts: Some(
+            saved_hosts
+                .into_iter()
+                .map(|h| DnsHostDto {
+                    pattern: h.pattern,
+                    ip: h.ip,
+                    ttl: h.ttl.clamp(1, chaos_core::dns_hosts::MAX_DNS_HOST_TTL as i64) as u32,
+                    enabled: h.enabled != 0,
+                })
+                .collect(),
+        ),
     }))
 }
 

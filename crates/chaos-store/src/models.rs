@@ -97,6 +97,16 @@ pub struct DnsRule {
     pub enabled: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
+pub struct DnsHost {
+    pub id: String,
+    pub pattern: String,
+    pub ip: String,
+    pub ttl: i64,
+    pub sort_order: i64,
+    pub enabled: i64,
+}
+
 impl User {
     pub const ROLE_ADMIN: &'static str = "admin";
     pub const ROLE_USER: &'static str = "user";

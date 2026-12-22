@@ -20,9 +20,10 @@ pub use api_keys::{
 };
 pub use config_plane::{
     add_group_member, clear_groups, delete_group, delete_meta, ensure_config_defaults, get_meta,
-    insert_group, list_all_group_members, list_dns_rules, list_dns_upstreams, list_group_members,
-    list_groups, list_routing_rules, publish_orchestration_v2, remove_group_member, replace_dns,
-    replace_group_members, replace_routing_rules, restore_orchestration_publication,
+    insert_group, list_all_group_members, list_dns_hosts, list_dns_rules, list_dns_upstreams,
+    list_group_members, list_groups, list_routing_rules, publish_orchestration_v2,
+    remove_group_member, replace_dns, replace_dns_hosts, replace_group_members,
+    replace_routing_rules, restore_orchestration_publication,
     set_member_weight, set_meta, snapshot_orchestration_publication, update_group,
     OrchestrationPublicationSnapshot, PublishedGroup, PublishedOrchestration,
     PublishedOrchestrationPlan, PublishedRoutingRule, META_DNS_FALLBACK, META_NETWORK_DOCUMENT,
@@ -36,8 +37,8 @@ pub use config_profiles::{
 };
 pub use latency::{list_latency_results, list_latency_results_for_ids, upsert_latency_result};
 pub use models::{
-    now_rfc3339, parse_rfc3339, DnsRule, DnsUpstream, Group, GroupMember, LatencyResult, Node,
-    RoutingRule, Subscription, User,
+    now_rfc3339, parse_rfc3339, DnsHost, DnsRule, DnsUpstream, Group, GroupMember, LatencyResult,
+    Node, RoutingRule, Subscription, User,
 };
 pub use nodes::{
     delete_node, get_node, insert_node, insert_node_with_id, list_nodes, update_node,
