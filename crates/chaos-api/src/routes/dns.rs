@@ -182,7 +182,13 @@ async fn put_dns(
                 } else {
                     host.ttl.min(chaos_core::dns_hosts::MAX_DNS_HOST_TTL)
                 };
-                parsed.push((pattern, ip.to_string(), ttl as i64, index as i64, host.enabled));
+                parsed.push((
+                    pattern,
+                    ip.to_string(),
+                    ttl as i64,
+                    index as i64,
+                    host.enabled,
+                ));
             }
             Some(parsed)
         }
