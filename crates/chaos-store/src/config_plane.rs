@@ -811,10 +811,7 @@ mod tests {
         assert_eq!(dns_rules[0].expression, "qname(geosite:cn)");
         assert_eq!(dns_rules[0].upstream, "alidns");
         assert_eq!(
-            get_meta(&pool, META_DNS_FALLBACK)
-                .await
-                .unwrap()
-                .as_deref(),
+            get_meta(&pool, META_DNS_FALLBACK).await.unwrap().as_deref(),
             Some("googledns")
         );
 

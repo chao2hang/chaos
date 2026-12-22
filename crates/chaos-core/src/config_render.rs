@@ -1224,9 +1224,9 @@ mod tests {
         let rendered = render_dae_config(&[], &plane);
         assert!(rendered.contains("chaos_hosts: 'udp://127.0.0.1:5353'"));
         assert!(rendered.contains("qname(full: nas.local) -> chaos_hosts"));
-        assert!(rendered.contains(
-            "qname(suffix: home.lan) && !qname(full: home.lan) -> chaos_hosts"
-        ));
+        assert!(
+            rendered.contains("qname(suffix: home.lan) && !qname(full: home.lan) -> chaos_hosts")
+        );
         assert!(rendered.contains("qname(suffix: lab.lan) -> chaos_hosts"));
         assert!(!rendered.contains("off.local"));
     }

@@ -961,7 +961,10 @@ pub(crate) async fn load_config_plane(
             .map(|h| DnsHostForConfig {
                 pattern: h.pattern,
                 ip: h.ip,
-                ttl: h.ttl.clamp(1, chaos_core::dns_hosts::MAX_DNS_HOST_TTL as i64) as u32,
+                ttl: h
+                    .ttl
+                    .clamp(1, chaos_core::dns_hosts::MAX_DNS_HOST_TTL as i64)
+                    as u32,
                 enabled: h.enabled != 0,
             })
             .collect(),
