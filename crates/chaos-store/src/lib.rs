@@ -51,7 +51,7 @@ pub use subscriptions::{
 };
 pub use users::{
     count_users, create_admin_user, create_first_admin_user, create_user, create_user_with_role,
-    delete_user, find_user_by_id, find_user_by_username, list_users,
+    delete_user, find_user_by_id, find_user_by_username, list_users, update_user_password,
 };
 
 use anyhow::{Context, Result};

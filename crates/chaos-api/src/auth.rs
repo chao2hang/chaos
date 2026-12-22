@@ -22,7 +22,10 @@ use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 use std::time::Instant;
 
-use chaos_store::{count_users, create_first_admin_user, find_user_by_id, find_user_by_username};
+use chaos_store::{
+    count_users, create_first_admin_user, find_user_by_id, find_user_by_username, parse_rfc3339,
+    update_user_password,
+};
 
 use crate::error::ApiError;
 use crate::locale::RequestLocale;
@@ -173,6 +176,11 @@ pub struct Claims {
     /// `admin` for the install/setup account; other roles reserved for later.
     #[serde(default = "default_role")]
     pub role: String,
+    /// Token issue time (unix seconds). Defaults to 0 for tokens minted before
+    /// this field existed: the upgrade forces no re-login, but the first
+    /// password change then revokes those tokens like any older one.
+    #[serde(default)]
+    pub iat: i64,
     pub exp: i64,
 }
 
@@ -256,6 +264,12 @@ pub struct Credentials {
     pub password: String,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ChangePasswordRequest {
+    pub current_password: String,
+    pub new_password: String,
+}
+
 #[derive(Debug, Serialize)]
 pub struct TokenResponse {
     pub token: String,
@@ -270,6 +284,7 @@ pub fn auth_router() -> Router<AppState> {
     Router::new()
         .route("/setup", post(setup))
         .route("/login", post(login))
+        .route("/password", post(change_password))
         .route("/status", get(status))
         .route("/api-keys", get(list_keys).post(create_key))
         .route("/api-keys/{id}", delete(revoke_key))
@@ -501,6 +516,31 @@ pub fn issue_token_role(
     issue_token_with_role(user_id, username, role, secret, Locale::En)
 }
 
+/// Issue an admin JWT as if minted at `iat` (unix seconds) — tests simulate
+/// tokens issued before a password change; `iat = 0` reproduces a token from
+/// before the claim existed.
+#[cfg(test)]
+pub fn issue_token_with_iat(
+    user_id: &str,
+    username: &str,
+    secret: &str,
+    iat: i64,
+) -> Result<String, ApiError> {
+    let claims = Claims {
+        sub: user_id.to_string(),
+        username: username.to_string(),
+        role: "admin".into(),
+        iat,
+        exp: (Utc::now() + Duration::hours(JWT_TTL_HOURS)).timestamp(),
+    };
+    encode(
+        &Header::default(),
+        &claims,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .map_err(|e| ApiError::internal_logged(Locale::En, format!("jwt encode failed: {e}")))
+}
+
 fn issue_token_with_role(
     user_id: &str,
     username: &str,
@@ -508,12 +548,13 @@ fn issue_token_with_role(
     secret: &str,
     locale: Locale,
 ) -> Result<String, ApiError> {
-    let exp = (Utc::now() + Duration::hours(JWT_TTL_HOURS)).timestamp();
+    let now = Utc::now();
     let claims = Claims {
         sub: user_id.to_string(),
         username: username.to_string(),
         role: role.to_string(),
-        exp,
+        iat: now.timestamp(),
+        exp: (now + Duration::hours(JWT_TTL_HOURS)).timestamp(),
     };
     encode(
         &Header::default(),
@@ -690,6 +731,71 @@ async fn login(
     Ok(Json(TokenResponse { token }))
 }
 
+/// Change the caller's own password. The update stamps `password_changed_at`,
+/// which invalidates every token issued before it — including the caller's —
+/// so a fresh token is returned for the client to swap in and stay logged in.
+/// API keys are unaffected: they are revoked explicitly, not by rotation.
+async fn change_password(
+    user: AuthUser,
+    ClientIp(client_ip): ClientIp,
+    RequestLocale(locale): RequestLocale,
+    State(state): State<AppState>,
+    Json(body): Json<ChangePasswordRequest>,
+) -> Result<Json<TokenResponse>, ApiError> {
+    let Some(user) = find_user_by_id(&state.pool, &user.user_id).await? else {
+        return Err(ApiError::unauthorized("invalid_token", locale));
+    };
+
+    let (account_key, spray_key) = rate_limit_keys(client_ip, &user.username);
+
+    // Check rate limiting
+    {
+        let mut limiter = RATE_LIMITER.lock().unwrap();
+        let account_limited = limiter.check(&account_key, MAX_LOGIN_ATTEMPTS).0;
+        let spray_limited = spray_key
+            .as_deref()
+            .map(|key| limiter.check(key, MAX_SPRAY_ATTEMPTS).0)
+            .unwrap_or(false);
+        if account_limited || spray_limited {
+            return Err(ApiError::coded(
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                "too_many_attempts",
+                locale,
+            ));
+        }
+    }
+
+    if !verify_password_locale(&body.current_password, &user.password_hash, locale)? {
+        let mut limiter = RATE_LIMITER.lock().unwrap();
+        limiter.record_failure(&account_key);
+        if let Some(key) = spray_key.as_deref() {
+            limiter.record_failure(key);
+        }
+        return Err(ApiError::unauthorized("invalid_credentials", locale));
+    }
+
+    if body.new_password.len() < MIN_PASSWORD_LEN || body.new_password.len() > MAX_PASSWORD_LEN {
+        return Err(ApiError::bad_request("invalid_password", locale));
+    }
+
+    // A success only clears the account budget. The address-wide spray counter
+    // stays, exactly as in `login`.
+    RATE_LIMITER.lock().unwrap().clear(&account_key);
+
+    let hash = hash_password_locale(&body.new_password, locale)?;
+    update_user_password(&state.pool, &user.id, &hash)
+        .await?
+        .ok_or_else(|| ApiError::unauthorized("invalid_token", locale))?;
+    let token = issue_token_with_role(
+        &user.id,
+        &user.username,
+        &user.role,
+        &state.jwt_secret,
+        locale,
+    )?;
+    Ok(Json(TokenResponse { token }))
+}
+
 async fn status(State(state): State<AppState>) -> Result<Json<StatusResponse>, ApiError> {
     let n = count_users(&state.pool).await?;
     Ok(Json(StatusResponse { initialized: n > 0 }))
@@ -724,6 +830,21 @@ impl FromRequestParts<AppState> for AuthUser {
         let user = find_user_by_id(&state.pool, &claims.sub)
             .await?
             .ok_or_else(|| ApiError::unauthorized("invalid_token", locale))?;
+        // A password change revokes every token issued before it, so a leaked
+        // JWT cannot outlive the password change it prompted. Tokens minted
+        // before `iat` existed decode as 0 and pass until the first change. An
+        // unparseable stamp is treated as no restriction: logging everyone out
+        // over a timestamp bug is worse than keeping one stale token.
+        if let Some(changed_at) = user.password_changed_at.as_deref().and_then(parse_rfc3339) {
+            if claims.iat < changed_at.timestamp() {
+                return Err(ApiError::unauthorized("invalid_token", locale));
+            }
+        } else if user.password_changed_at.is_some() {
+            tracing::warn!(
+                password_changed_at = ?user.password_changed_at,
+                "unparseable password_changed_at; skipping token rotation check"
+            );
+        }
         Ok(AuthUser {
             user_id: user.id,
             role: user.role,
@@ -792,7 +913,7 @@ mod tests {
     use super::*;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
-    use chaos_store::{connect, migrate};
+    use chaos_store::{connect, create_admin_user, migrate};
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
@@ -809,6 +930,31 @@ mod tests {
     async fn json_body(res: axum::response::Response) -> serde_json::Value {
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    fn authed_get(token: &str, uri: &str) -> Request<Body> {
+        Request::builder()
+            .method("GET")
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap()
+    }
+
+    fn password_change(token: &str, current_password: &str, new_password: &str) -> Request<Body> {
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/auth/password")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(
+                serde_json::json!({
+                    "current_password": current_password,
+                    "new_password": new_password,
+                })
+                .to_string(),
+            ))
+            .unwrap()
     }
 
     #[test]
@@ -1162,5 +1308,170 @@ mod tests {
         let claims = decode_token(&token, secret).unwrap();
         assert_eq!(claims.sub, "uid-1");
         assert_eq!(claims.username, "admin");
+        assert!(claims.iat > 0);
+    }
+
+    /// Wrong current passwords draw from the same lockout budget as wrong
+    /// logins, so guessing through the change route cannot outlive the limiter.
+    #[tokio::test]
+    async fn change_password_locks_out_after_repeated_wrong_current_passwords() {
+        let (app, state) = test_app().await;
+        let user = create_admin_user(
+            &state.pool,
+            "pw-lockout",
+            &hash_password("password1").unwrap(),
+        )
+        .await
+        .unwrap();
+        let token = issue_token(&user.id, "pw-lockout", &state.jwt_secret).unwrap();
+
+        for _ in 0..MAX_LOGIN_ATTEMPTS {
+            let res = app
+                .clone()
+                .oneshot(password_change(&token, "wrongpass", "newpassword1"))
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(json_body(res).await["error"]["code"], "invalid_credentials");
+        }
+        let res = app
+            .oneshot(password_change(&token, "wrongpass", "newpassword1"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(json_body(res).await["error"]["code"], "too_many_attempts");
+    }
+
+    /// A successful change swaps the hash and revokes every token issued before
+    /// it; the fresh token in the response keeps the caller logged in.
+    #[tokio::test]
+    async fn change_password_revokes_older_tokens_and_returns_a_fresh_one() {
+        let (app, state) = test_app().await;
+        let user = create_admin_user(
+            &state.pool,
+            "pw-rotate",
+            &hash_password("password1").unwrap(),
+        )
+        .await
+        .unwrap();
+        // Minted an hour before the change, like a token that leaked earlier.
+        let old_token = issue_token_with_iat(
+            &user.id,
+            "pw-rotate",
+            &state.jwt_secret,
+            Utc::now().timestamp() - 3600,
+        )
+        .unwrap();
+
+        let res = app
+            .clone()
+            .oneshot(password_change(&old_token, "password1", "newpassword1"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let new_token = json_body(res).await["token"].as_str().unwrap().to_string();
+        assert_ne!(new_token, old_token);
+
+        // The token that did not come back in the response is dead...
+        let res = app
+            .clone()
+            .oneshot(authed_get(&old_token, "/api/v1/auth/api-keys"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(json_body(res).await["error"]["code"], "invalid_token");
+        // ...while the fresh one, minted after the change, still works.
+        let res = app
+            .clone()
+            .oneshot(authed_get(&new_token, "/api/v1/auth/api-keys"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // The stored hash really changed: the new password logs in, the old
+        // one no longer does.
+        let login = |password: &str| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/v1/auth/login")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({"username": "pw-rotate", "password": password}).to_string(),
+                ))
+                .unwrap()
+        };
+        let res = app.clone().oneshot(login("newpassword1")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let res = app.oneshot(login("password1")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// The new password is held to the signup length bounds, and a rejected
+    /// change must not have revoked the caller's token.
+    #[tokio::test]
+    async fn change_password_rejects_a_short_new_password_without_revoking() {
+        let (app, state) = test_app().await;
+        let user = create_admin_user(
+            &state.pool,
+            "pw-short",
+            &hash_password("password1").unwrap(),
+        )
+        .await
+        .unwrap();
+        let token = issue_token(&user.id, "pw-short", &state.jwt_secret).unwrap();
+
+        let res = app
+            .clone()
+            .oneshot(password_change(&token, "password1", "short"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(json_body(res).await["error"]["code"], "invalid_password");
+
+        // Rejected: no change stamp was written, so the old token still works.
+        let res = app
+            .oneshot(authed_get(&token, "/api/v1/auth/api-keys"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+
+    /// Tokens minted before the `iat` claim existed decode with `iat = 0`; they
+    /// survive the upgrade but die at the first password change.
+    #[tokio::test]
+    async fn pre_iat_tokens_work_until_the_first_password_change() {
+        let (app, state) = test_app().await;
+        let user = create_admin_user(
+            &state.pool,
+            "pw-legacy",
+            &hash_password("password1").unwrap(),
+        )
+        .await
+        .unwrap();
+        let legacy = issue_token_with_iat(&user.id, "pw-legacy", &state.jwt_secret, 0).unwrap();
+
+        // No password has been changed yet, so the legacy token still works.
+        let res = app
+            .clone()
+            .oneshot(authed_get(&legacy, "/api/v1/auth/api-keys"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        let current = issue_token(&user.id, "pw-legacy", &state.jwt_secret).unwrap();
+        let res = app
+            .clone()
+            .oneshot(password_change(&current, "password1", "newpassword1"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+
+        // Correctly signed and unexpired, but issued before the change.
+        let res = app
+            .oneshot(authed_get(&legacy, "/api/v1/auth/api-keys"))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(json_body(res).await["error"]["code"], "invalid_token");
     }
 }

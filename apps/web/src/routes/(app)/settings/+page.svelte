@@ -8,6 +8,7 @@
 		listApiKeys,
 		createApiKey,
 		revokeApiKey,
+		changePassword,
 		checkUpdate,
 		getUpdateStatus,
 		applyUpdate,
@@ -26,11 +27,21 @@
 	import ConfirmDialog from '$lib/components/ui/ConfirmDialog.svelte';
 	import Field from '$lib/components/ui/Field.svelte';
 	import LoadingState from '$lib/components/ui/LoadingState.svelte';
+	import PasswordInput from '$lib/components/ui/PasswordInput.svelte';
 	import PageHeader from '$lib/components/ui/PageHeader.svelte';
 	import Section from '$lib/components/ui/Section.svelte';
 	import TableFrame from '$lib/components/ui/TableFrame.svelte';
 	import { toast } from '$lib/toast.svelte';
 
+	let changeCurrentPassword = $state('');
+	let changeNewPassword = $state('');
+	let changeConfirmPassword = $state('');
+	let changingPassword = $state(false);
+	const confirmError = $derived(
+		changeConfirmPassword && changeNewPassword !== changeConfirmPassword
+			? t('settings.passwordMismatch')
+			: ''
+	);
 	let users = $state<UserDto[]>([]);
 	let loaded = $state(false);
 	let createOpen = $state(false);
@@ -93,6 +104,33 @@
 			}
 		} finally {
 			loaded = true;
+		}
+	}
+
+	async function onChangePassword() {
+		if (!changeCurrentPassword || changeNewPassword.length < 8) {
+			toast.error({ title: t('settings.changePasswordInvalid') });
+			return;
+		}
+		if (changeNewPassword !== changeConfirmPassword) {
+			toast.error({ title: t('settings.passwordMismatch') });
+			return;
+		}
+		changingPassword = true;
+		try {
+			// The token swap happens inside changePassword, so the session
+			// survives the revocation this change causes.
+			await changePassword(changeCurrentPassword, changeNewPassword);
+			toast.success({ title: t('settings.changePasswordSuccess') });
+			changeCurrentPassword = '';
+			changeNewPassword = '';
+			changeConfirmPassword = '';
+		} catch (cause) {
+			toast.error({
+				title: cause instanceof ApiClientError ? apiErrorText(cause) : t('settings.changePasswordFailed')
+			});
+		} finally {
+			changingPassword = false;
 		}
 	}
 
@@ -371,6 +409,55 @@
 			</Button>
 		{/snippet}
 </PageHeader>
+
+	<Section
+		title={t('settings.changePasswordTitle')}
+		description={t('settings.changePasswordDescription')}
+	>
+		<form class="form-stack" onsubmit={(e) => { e.preventDefault(); void onChangePassword(); }}>
+			<div class="password-grid">
+				<div class="password-grid-current">
+					<Field label={t('settings.currentPassword')} forId="current-password">
+						<PasswordInput
+							id="current-password"
+							bind:value={changeCurrentPassword}
+							autocomplete="current-password"
+							label={t('settings.currentPassword')}
+							disabled={changingPassword}
+						/>
+					</Field>
+				</div>
+				<Field label={t('settings.newPassword')} forId="new-password" hint={t('settings.passwordHint')}>
+					<PasswordInput
+						id="new-password"
+						bind:value={changeNewPassword}
+						autocomplete="new-password"
+						label={t('settings.newPassword')}
+						disabled={changingPassword}
+					/>
+				</Field>
+				<Field
+					label={t('settings.confirmPassword')}
+					forId="confirm-password"
+					error={confirmError}
+				>
+					<PasswordInput
+						id="confirm-password"
+						bind:value={changeConfirmPassword}
+						autocomplete="new-password"
+						label={t('settings.confirmPassword')}
+						disabled={changingPassword}
+					/>
+				</Field>
+			</div>
+			<div class="form-footer">
+				<span>{t('settings.passwordHint')}</span>
+				<Button type="submit" variant="primary" loading={changingPassword} disabled={!!confirmError}>
+					{t('settings.changePasswordSubmit')}
+				</Button>
+			</div>
+		</form>
+	</Section>
 
 		<Section
 		title={t('settings.systemUpdate')}
@@ -672,6 +759,18 @@
 		align-items: end;
 	}
 
+	.password-grid {
+		display: grid;
+		grid-template-columns: 1fr 1fr;
+		gap: var(--space-4);
+		align-items: end;
+	}
+
+	/* Current password sits on its own row; new + confirm pair up below it. */
+	.password-grid-current {
+		grid-column: 1 / -1;
+	}
+
 	.role-badge {
 		display: inline-flex;
 		align-items: center;
@@ -696,7 +795,8 @@
 	@media (max-width: 720px) {
 		.form-grid,
 		.update-metrics,
-		.scope-grid {
+		.scope-grid,
+		.password-grid {
 			grid-template-columns: 1fr;
 		}
 		.secret-row { align-items: stretch; flex-direction: column; }
