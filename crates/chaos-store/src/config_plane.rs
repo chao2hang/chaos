@@ -763,7 +763,7 @@ async fn ensure_dns_defaults(pool: &SqlitePool) -> Result<()> {
             pool,
             &[
                 ("alidns".into(), "udp://223.5.5.5:53".into(), 0),
-                ("googledns".into(), "tcp+udp://8.8.8.8:53".into(), 1),
+                ("googledns".into(), "tcp://8.8.8.8:53".into(), 1),
             ],
             &[("qname(geosite:cn)".into(), "alidns".into(), 0, true)],
             "googledns",
@@ -804,7 +804,7 @@ mod tests {
         let ups = list_dns_upstreams(&pool).await.unwrap();
         assert_eq!(ups.len(), 2);
         assert_eq!(ups[0].address, "udp://223.5.5.5:53");
-        assert_eq!(ups[1].address, "tcp+udp://8.8.8.8:53");
+        assert_eq!(ups[1].address, "tcp://8.8.8.8:53");
 
         let dns_rules = list_dns_rules(&pool).await.unwrap();
         assert_eq!(dns_rules.len(), 1);

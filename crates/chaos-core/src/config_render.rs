@@ -185,7 +185,7 @@ impl Default for ConfigPlane {
                 },
                 DnsUpstreamForConfig {
                     name: "googledns".into(),
-                    address: "tcp+udp://8.8.8.8:53".into(),
+                    address: "tcp://8.8.8.8:53".into(),
                 },
             ],
             dns_rules: vec![DnsRuleForConfig {
@@ -1236,7 +1236,7 @@ mod tests {
         let rendered = render_dae_config(&[], &ConfigPlane::default());
         assert!(rendered.contains("so_mark_from_dae: 256\n"));
         assert!(rendered.contains("alidns: 'udp://223.5.5.5:53'\n"));
-        assert!(rendered.contains("googledns: 'tcp+udp://8.8.8.8:53'\n"));
+        assert!(rendered.contains("googledns: 'tcp://8.8.8.8:53'\n"));
         assert!(rendered.contains("qname(geosite:cn) -> alidns\n"));
         assert!(rendered.contains("fallback: googledns\n"));
         assert!(rendered.contains(
