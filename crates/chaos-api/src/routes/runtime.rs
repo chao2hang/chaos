@@ -127,9 +127,11 @@ pub struct HealthProbeResult {
 /// Probe targets used to verify the transparent proxy actually forwards traffic.
 /// HTTP (not HTTPS) is used so a TLS `bad record mac` surfaces as a clean
 /// transport error rather than an opaque TLS alert, making failures detectable.
+/// Both targets resolve to non-CN anycast edges so they traverse the proxy
+/// instead of silently bypassing via `geoip:cn -> direct`.
 const HEALTH_PROBE_TARGETS: &[&str] = &[
     "http://cp.cloudflare.com/",
-    "http://www.gstatic.com/generate_204",
+    "http://detectportal.firefox.com/canonical.html",
 ];
 const HEALTH_PROBE_ATTEMPTS: u32 = 4;
 const HEALTH_PROBE_REQUIRED_OK: u32 = 2;
@@ -1504,10 +1506,19 @@ async fn stream_logs(_user: AuthUser) -> Sse<impl Stream<Item = Result<Event, In
 pub struct DiagnosticsResponse {
     pub kernel_version: String,
     pub kernel_ok: bool,
+    /// True when the kernel is >= 6.6, where TC `bpf_sk_assign()` supports
+    /// `SO_REUSEPORT` tproxy listeners (older 6.1 vendor kernels return
+    /// `-ESOCKTNOSUPPORT` with stock dae v2.x).
+    pub kernel_bpf_sk_assign_ok: bool,
     pub ebpf_supported: bool,
     pub cgroup2_mounted: bool,
     pub bpf_fs_mounted: bool,
     pub ip_forward: bool,
+    /// Value of `net.ipv4.conf.default.rp_filter`; values != 0 can cause
+    /// `dae0peer` inside `daens` to drop proxied IPv4 packets on older kernels.
+    pub default_rp_filter: Option<i32>,
+    /// Active dae0 virtual link driver (`"netkit"` or `"veth"`), when running.
+    pub dataplane_mode: Option<String>,
     pub interfaces: Vec<String>,
     pub dae_binary_version: Option<String>,
     pub permissions: DiagnosticsPermissions,
@@ -1611,10 +1622,13 @@ async fn read_diagnostics_within(
 fn read_diagnostics() -> DiagnosticsResponse {
     let kernel_version = read_kernel_version();
     let kernel_ok = check_kernel_version(&kernel_version);
+    let kernel_bpf_sk_assign_ok = check_kernel_at_least(&kernel_version, 6, 6);
     let ebpf_supported = kernel_ok; // eBPF requires kernel >= 5.17
     let cgroup2_mounted = std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists();
     let bpf_fs_mounted = std::path::Path::new("/sys/fs/bpf").is_dir();
     let ip_forward = read_ip_forward();
+    let default_rp_filter = read_default_rp_filter();
+    let dataplane_mode = read_dataplane_mode();
     let interfaces = list_interfaces();
     let dae_binary_version = read_dae_version();
     let permissions = check_permissions();
@@ -1626,10 +1640,13 @@ fn read_diagnostics() -> DiagnosticsResponse {
     DiagnosticsResponse {
         kernel_version,
         kernel_ok,
+        kernel_bpf_sk_assign_ok,
         ebpf_supported,
         cgroup2_mounted,
         bpf_fs_mounted,
         ip_forward,
+        default_rp_filter,
+        dataplane_mode,
         interfaces,
         dae_binary_version,
         permissions,
@@ -1833,14 +1850,18 @@ fn read_kernel_version() -> String {
 
 /// dae requires kernel >= 5.17 for eBPF features.
 fn check_kernel_version(version: &str) -> bool {
+    check_kernel_at_least(version, 5, 17)
+}
+
+fn check_kernel_at_least(version: &str, min_major: u32, min_minor: u32) -> bool {
     let parts: Vec<u32> = version
         .split('.')
         .take(2)
         .filter_map(|p| p.parse().ok())
         .collect();
     match parts.as_slice() {
-        [major, minor] => *major > 5 || (*major == 5 && *minor >= 17),
-        [major] => *major > 5,
+        [major, minor] => *major > min_major || (*major == min_major && *minor >= min_minor),
+        [major] => *major > min_major,
         _ => false,
     }
 }
@@ -1849,6 +1870,38 @@ fn read_ip_forward() -> bool {
     std::fs::read_to_string("/proc/sys/net/ipv4/ip_forward")
         .map(|v| v.trim() == "1")
         .unwrap_or(false)
+}
+
+fn read_default_rp_filter() -> Option<i32> {
+    std::fs::read_to_string("/proc/sys/net/ipv4/conf/default/rp_filter")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+}
+
+fn read_dataplane_mode() -> Option<String> {
+    if !std::path::Path::new("/sys/class/net/dae0").exists() {
+        return None;
+    }
+    let output = std::process::Command::new("ethtool")
+        .args(["-i", "dae0"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_ethtool_driver(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_ethtool_driver(stdout: &str) -> Option<String> {
+    for line in stdout.lines() {
+        if let Some(rest) = line.trim().strip_prefix("driver:") {
+            let driver = rest.trim();
+            if !driver.is_empty() {
+                return Some(driver.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn list_interfaces() -> Vec<String> {
@@ -1872,6 +1925,7 @@ fn is_physical_nic(name: &str) -> bool {
     if lower.starts_with("ens")
         || lower.starts_with("enp")
         || lower.starts_with("enx")
+        || lower.starts_with("end")
         || lower.starts_with("eth")
         || lower.starts_with("eno")
     {
@@ -2373,5 +2427,28 @@ mod tests {
                 "target must be plain HTTP: {target}"
             );
         }
+    }
+
+    #[test]
+    fn kernel_version_thresholds_detect_ebpf_and_bpf_sk_assign_support() {
+        assert!(!check_kernel_version("5.15.0"));
+        assert!(check_kernel_version("5.17.0"));
+        assert!(check_kernel_version("6.1.115-vendor-rk35xx"));
+        assert!(!check_kernel_at_least("6.1.115-vendor-rk35xx", 6, 6));
+        assert!(check_kernel_at_least("6.6.0", 6, 6));
+        assert!(check_kernel_at_least("7.3.8-edge-rockchip64", 6, 6));
+    }
+
+    #[test]
+    fn parse_ethtool_driver_extracts_netkit_or_veth() {
+        assert_eq!(
+            parse_ethtool_driver("driver: netkit\nversion: 7.3.8\n"),
+            Some("netkit".into())
+        );
+        assert_eq!(
+            parse_ethtool_driver("driver: veth\nversion: 1.0\n"),
+            Some("veth".into())
+        );
+        assert_eq!(parse_ethtool_driver("version: 1.0\n"), None);
     }
 }

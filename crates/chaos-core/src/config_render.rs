@@ -172,7 +172,8 @@ impl Default for ConfigPlane {
                 members: vec![],
             }],
             routing_rules: vec![RoutingRuleForConfig {
-                expression: "pname(NetworkManager, systemd-resolved)".into(),
+                expression: "pname(NetworkManager, systemd-resolved, systemd-timesyncd, dnsmasq)"
+                    .into(),
                 outbound: "must_direct".into(),
                 enabled: true,
             }],
@@ -180,15 +181,19 @@ impl Default for ConfigPlane {
             dns_upstreams: vec![
                 DnsUpstreamForConfig {
                     name: "alidns".into(),
-                    address: "udp://dns.alidns.com:53".into(),
+                    address: "udp://223.5.5.5:53".into(),
                 },
                 DnsUpstreamForConfig {
                     name: "googledns".into(),
-                    address: "tcp+udp://dns.google:53".into(),
+                    address: "tcp+udp://8.8.8.8:53".into(),
                 },
             ],
-            dns_rules: vec![],
-            dns_fallback: "alidns".into(),
+            dns_rules: vec![DnsRuleForConfig {
+                expression: "qname(geosite:cn)".into(),
+                upstream: "alidns".into(),
+                enabled: true,
+            }],
+            dns_fallback: "googledns".into(),
             dns_hosts: vec![],
             dns_hosts_addr: None,
         }
@@ -225,6 +230,7 @@ pub fn render_dae_config_with_network(
     out.push_str(dae_log_level());
     out.push('\n');
     out.push_str("  tproxy_port: 12345\n");
+    out.push_str("  so_mark_from_dae: 256\n");
     out.push_str("  allow_insecure: false\n");
     out.push_str("  wan_interface: ");
     out.push_str(&wan);
@@ -1221,6 +1227,19 @@ mod tests {
         assert!(rendered.contains("qname(suffix: home.lan) && !qname(full: home.lan) -> chaos_hosts"));
         assert!(rendered.contains("qname(suffix: lab.lan) -> chaos_hosts"));
         assert!(!rendered.contains("off.local"));
+    }
+
+    #[test]
+    fn default_plane_uses_ip_dns_upstreams_split_routing_and_so_mark() {
+        let rendered = render_dae_config(&[], &ConfigPlane::default());
+        assert!(rendered.contains("so_mark_from_dae: 256\n"));
+        assert!(rendered.contains("alidns: 'udp://223.5.5.5:53'\n"));
+        assert!(rendered.contains("googledns: 'tcp+udp://8.8.8.8:53'\n"));
+        assert!(rendered.contains("qname(geosite:cn) -> alidns\n"));
+        assert!(rendered.contains("fallback: googledns\n"));
+        assert!(rendered.contains(
+            "pname(NetworkManager, systemd-resolved, systemd-timesyncd, dnsmasq) -> must_direct\n"
+        ));
     }
 
     #[test]

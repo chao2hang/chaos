@@ -388,10 +388,13 @@ export type LogsResponse = {
 export type DiagnosticsResponse = {
 	kernel_version: string;
 	kernel_ok: boolean;
+	kernel_bpf_sk_assign_ok?: boolean;
 	ebpf_supported: boolean;
 	cgroup2_mounted: boolean;
 	bpf_fs_mounted: boolean;
 	ip_forward: boolean;
+	default_rp_filter?: number | null;
+	dataplane_mode?: string | null;
 	interfaces: string[];
 	dae_binary_version: string | null;
 	permissions: {

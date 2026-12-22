@@ -737,7 +737,7 @@ pub async fn ensure_config_defaults(pool: &SqlitePool) -> Result<()> {
         replace_routing_rules(
             pool,
             &[(
-                "pname(NetworkManager, systemd-resolved)".into(),
+                "pname(NetworkManager, systemd-resolved, systemd-timesyncd, dnsmasq)".into(),
                 "must_direct".into(),
                 0,
                 true,
@@ -762,15 +762,15 @@ async fn ensure_dns_defaults(pool: &SqlitePool) -> Result<()> {
         replace_dns(
             pool,
             &[
-                ("alidns".into(), "udp://dns.alidns.com:53".into(), 0),
-                ("googledns".into(), "tcp+udp://dns.google:53".into(), 1),
+                ("alidns".into(), "udp://223.5.5.5:53".into(), 0),
+                ("googledns".into(), "tcp+udp://8.8.8.8:53".into(), 1),
             ],
-            &[],
-            "alidns",
+            &[("qname(geosite:cn)".into(), "alidns".into(), 0, true)],
+            "googledns",
         )
         .await?;
     } else if get_meta(pool, META_DNS_FALLBACK).await?.is_none() {
-        set_meta(pool, META_DNS_FALLBACK, "alidns").await?;
+        set_meta(pool, META_DNS_FALLBACK, "googledns").await?;
     }
 
     Ok(())
@@ -803,6 +803,20 @@ mod tests {
 
         let ups = list_dns_upstreams(&pool).await.unwrap();
         assert_eq!(ups.len(), 2);
+        assert_eq!(ups[0].address, "udp://223.5.5.5:53");
+        assert_eq!(ups[1].address, "tcp+udp://8.8.8.8:53");
+
+        let dns_rules = list_dns_rules(&pool).await.unwrap();
+        assert_eq!(dns_rules.len(), 1);
+        assert_eq!(dns_rules[0].expression, "qname(geosite:cn)");
+        assert_eq!(dns_rules[0].upstream, "alidns");
+        assert_eq!(
+            get_meta(&pool, META_DNS_FALLBACK)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("googledns")
+        );
 
         replace_routing_rules(
             &pool,
