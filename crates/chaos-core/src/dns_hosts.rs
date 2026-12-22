@@ -388,7 +388,10 @@ mod tests {
         let resp = build_dns_response(&make_query(0x1234, "nas.home.lan", QTYPE_A), &records)
             .expect("response");
         assert_eq!(&resp[0..2], &[0x12, 0x34]);
-        assert_eq!(u16::from_be_bytes([resp[2], resp[3]]) & 0x000F, RCODE_NOERROR);
+        assert_eq!(
+            u16::from_be_bytes([resp[2], resp[3]]) & 0x000F,
+            RCODE_NOERROR
+        );
         assert_eq!(u16::from_be_bytes([resp[6], resp[7]]), 1);
         assert_eq!(&resp[resp.len() - 4..], &[192, 168, 1, 20]);
 

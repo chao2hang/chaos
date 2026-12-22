@@ -8,8 +8,8 @@ use tokio::net::UdpSocket;
 use tokio::sync::RwLock;
 
 use chaos_core::dns_hosts::{
-    build_dns_response, DEFAULT_DNS_HOSTS_ADDR, DEFAULT_DNS_HOST_TTL, MAX_DNS_HOST_TTL,
-    DnsHostRecord,
+    build_dns_response, DnsHostRecord, DEFAULT_DNS_HOSTS_ADDR, DEFAULT_DNS_HOST_TTL,
+    MAX_DNS_HOST_TTL,
 };
 
 pub type SharedDnsHosts = Arc<RwLock<Vec<DnsHostRecord>>>;
