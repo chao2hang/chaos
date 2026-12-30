@@ -127,16 +127,20 @@ pub struct HealthProbeResult {
 /// Probe targets used to verify the transparent proxy actually forwards traffic.
 /// HTTP (not HTTPS) is used so a TLS `bad record mac` surfaces as a clean
 /// transport error rather than an opaque TLS alert, making failures detectable.
-/// Both targets resolve to non-CN anycast edges so they traverse the proxy
+/// IP literals keep verification independent of the device's DNS upstream,
+/// which may itself be routed through the proxy or fail during a reload
+/// handoff, and they are non-CN anycast edges so they traverse the proxy
 /// instead of silently bypassing via `geoip:cn -> direct`.
 const HEALTH_PROBE_TARGETS: &[&str] = &[
-    "http://cp.cloudflare.com/",
-    "http://detectportal.firefox.com/canonical.html",
+    "http://1.1.1.1/",
+    "http://1.0.0.1/",
+    "http://208.67.222.222/",
 ];
-const HEALTH_PROBE_ATTEMPTS: u32 = 4;
+const HEALTH_PROBE_ATTEMPTS: u32 = 6;
 const HEALTH_PROBE_REQUIRED_OK: u32 = 2;
-const HEALTH_PROBE_SETTLE_MS: u64 = 1500;
-const HEALTH_PROBE_TIMEOUT_SECS: u64 = 6;
+const HEALTH_PROBE_SETTLE_MS: u64 = 2000;
+const HEALTH_PROBE_TIMEOUT_SECS: u64 = 4;
+const HEALTH_PROBE_RETRY_DELAY_MS: u64 = 400;
 
 /// Shared client for the data-plane health probes. Health is polled from the
 /// console, so rebuilding the client per probe repeatedly paid for a fresh
@@ -695,6 +699,15 @@ async fn probe_dataplane() -> HealthCheckReport {
         // Stop early once we have enough successes.
         if successes >= HEALTH_PROBE_REQUIRED_OK {
             break;
+        }
+        if attempt + 1 < HEALTH_PROBE_ATTEMPTS {
+            // The staged handoff can reject connections for a moment while the
+            // old control plane drains; space retries out instead of burning
+            // every attempt inside that window.
+            tokio::time::sleep(std::time::Duration::from_millis(
+                HEALTH_PROBE_RETRY_DELAY_MS,
+            ))
+            .await;
         }
     }
 
@@ -2433,11 +2446,21 @@ mod tests {
         }
         assert!(!HEALTH_PROBE_TARGETS.is_empty());
         // Each attempt targets a URL; ensure all are HTTP so TLS corruption
-        // surfaces as a transport error we can classify.
+        // surfaces as a transport error we can classify, and IP literals so a
+        // broken DNS upstream cannot fail the data plane check by itself.
         for target in HEALTH_PROBE_TARGETS {
             assert!(
                 target.starts_with("http://"),
                 "target must be plain HTTP: {target}"
+            );
+            let host = target
+                .trim_start_matches("http://")
+                .split('/')
+                .next()
+                .unwrap_or_default();
+            assert!(
+                host.chars().all(|c| c.is_ascii_digit() || c == '.'),
+                "target must use an IP literal: {target}"
             );
         }
     }
