@@ -195,6 +195,26 @@ const STALE_RELOAD_AFTER: std::time::Duration = std::time::Duration::from_secs(1
 /// never turn "not finished yet" into "rejected" on its own.
 const RELOAD_PROGRESS_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
 
+/// A completed reload keeps its previous generation draining for a few seconds.
+/// A reload sent inside that window is ignored by dae, which is a transient
+/// handoff condition rather than a config refusal.
+const RELOAD_RETIREMENT_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
+const RELOAD_RETIREMENT_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Whether a rejected reload only means the previous generation is still
+/// draining and the same request can be retried after a short wait.
+fn is_transient_reload_rejection(report: Option<&ReloadReport>, detail: &str) -> bool {
+    if matches!(
+        report.map(|report| report.progress),
+        Some(ReloadProgress::Busy)
+    ) {
+        return true;
+    }
+    let lower = detail.to_ascii_lowercase();
+    lower.contains("still retiring old generation")
+        || lower.contains("another dae reload is already in progress")
+}
+
 /// Reset a stale in-flight marker so the next `dae reload` is not ignored.
 ///
 /// Returns the entry that was cleared. Never touches `Done`/`Error`: those are
@@ -423,6 +443,27 @@ impl DaeManager {
     /// If dae is not running, falls back to a cold start.
     /// Returns the outcome so callers can report the method used.
     pub async fn hot_reload(&self) -> Result<ReloadOutcome> {
+        let deadline = tokio::time::Instant::now() + RELOAD_RETIREMENT_WAIT;
+        loop {
+            let outcome = self.hot_reload_once().await?;
+            if let ReloadOutcome::Rejected(detail) = &outcome {
+                let report = read_reload_progress(Path::new(RELOAD_PROGRESS_PATH));
+                if is_transient_reload_rejection(report.as_ref(), detail)
+                    && tokio::time::Instant::now() < deadline
+                {
+                    tracing::info!(
+                        detail = %detail,
+                        "previous dae generation is still retiring; retrying hot reload"
+                    );
+                    tokio::time::sleep(RELOAD_RETIREMENT_POLL).await;
+                    continue;
+                }
+            }
+            return Ok(outcome);
+        }
+    }
+
+    async fn hot_reload_once(&self) -> Result<ReloadOutcome> {
         if !self.bin.is_file() {
             bail!("dae binary missing or not a file: {}", self.bin.display());
         }
@@ -1132,5 +1173,36 @@ mod tests {
             "an Error entry must survive so the operator still sees it"
         );
         fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn retiring_reload_is_recognized_as_transient() {
+        let retiring = ReloadReport {
+            progress: ReloadProgress::Error,
+            detail: "reload request ignored: previous reload is still retiring old generation"
+                .into(),
+        };
+        assert!(is_transient_reload_rejection(
+            Some(&retiring),
+            &retiring.detail
+        ));
+
+        let busy = ReloadReport {
+            progress: ReloadProgress::Busy,
+            detail: String::new(),
+        };
+        assert!(is_transient_reload_rejection(
+            Some(&busy),
+            "another dae reload is already in progress"
+        ));
+
+        let refused = ReloadReport {
+            progress: ReloadProgress::Error,
+            detail: "line 12: unknown outbound".into(),
+        };
+        assert!(!is_transient_reload_rejection(
+            Some(&refused),
+            &refused.detail
+        ));
     }
 }
