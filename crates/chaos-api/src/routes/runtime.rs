@@ -489,7 +489,17 @@ async fn apply_runtime(
     State(state): State<AppState>,
     RequestLocale(locale): RequestLocale,
 ) -> Result<Json<ApplyResponse>, ApiError> {
-    Ok(Json(apply_current_config(&state, locale).await?))
+    // The apply writes a new config, reloads dae and verifies traffic. A client
+    // timeout or disconnect must not drop that future mid-flight and leave dae
+    // stopped or a half-applied config behind.
+    let task_state = state.clone();
+    match tokio::spawn(async move { apply_current_config(&task_state, locale).await }).await {
+        Ok(result) => result.map(Json),
+        Err(error) => {
+            tracing::error!(error = %error, "runtime apply task failed");
+            Err(ApiError::internal(locale))
+        }
+    }
 }
 
 pub(crate) async fn apply_current_config(

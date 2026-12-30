@@ -1485,8 +1485,8 @@ mod tests {
             crate::auth::issue_token("u1", "admin", &state.jwt_secret).unwrap()
         };
 
-        // Roll the snapshot back to schema 8 by dropping the newest migration's
-        // table and its ledger row.
+        // Roll the snapshot back to schema 8 by dropping the newest migrations'
+        // tables and ledger rows.
         let older = dir.join("older.db");
         sqlx::query("VACUUM INTO ?")
             .bind(older.to_string_lossy().to_string())
@@ -1494,11 +1494,13 @@ mod tests {
             .await
             .unwrap();
         let older_pool = open_file(&older).await;
-        sqlx::query("DROP TABLE api_keys")
-            .execute(&older_pool)
-            .await
-            .unwrap();
-        sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 9")
+        for table in ["api_keys", "dns_hosts"] {
+            sqlx::query(&format!("DROP TABLE {table}"))
+                .execute(&older_pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("DELETE FROM _sqlx_migrations WHERE version >= 9")
             .execute(&older_pool)
             .await
             .unwrap();

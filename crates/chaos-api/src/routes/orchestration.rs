@@ -723,10 +723,37 @@ async fn publish_document(
 ) -> Result<Json<PublishResponse>, ApiError> {
     admin.require_admin(locale)?;
     admin.require_scope("orchestration:publish", locale)?;
-    let _runtime_guard = state.runtime_lock.lock().await;
-    load_draft(&state, locale).await?;
     let document = normalize_document(payload.into_document(locale)?);
     check_document_limits(&document, locale)?;
+    // Publication commits the new plan before applying it to dae. A client that
+    // disconnects or hits its request timeout must not cancel the handler
+    // between those steps: dropping the future skips the rollback and leaves
+    // the pending marker behind, which blocked every later publish.
+    let task_state = state.clone();
+    match tokio::spawn(async move { publish_document_locked(task_state, document, locale).await })
+        .await
+    {
+        Ok(result) => result.map(Json),
+        Err(error) => {
+            tracing::error!(error = %error, "orchestration publish task failed");
+            Err(ApiError::internal(locale))
+        }
+    }
+}
+
+async fn publish_document_locked(
+    state: AppState,
+    document: OrchestrationDocument,
+    locale: chaos_i18n::Locale,
+) -> Result<PublishResponse, ApiError> {
+    let _runtime_guard = state.runtime_lock.lock().await;
+    load_draft(&state, locale).await?;
+    // Recover a marker left by an interrupted publication before taking a new
+    // snapshot. Without this the commit below fails on the config_meta primary
+    // key and answers 500 on every attempt until the service restarts.
+    recover_pending_publication_locked(&state)
+        .await
+        .map_err(ApiError::from)?;
     let catalog = SourceCatalog::load(&state).await?;
     let (document, plan) = prepare_publish_plan(document, &catalog)
         .map_err(|error| map_prepare_error(error, locale))?;
@@ -768,15 +795,19 @@ async fn publish_document(
         }
     };
     chaos_store::delete_meta(&state.pool, chaos_store::META_ORCHESTRATION_PENDING).await?;
-    Ok(Json(PublishResponse {
+    Ok(PublishResponse {
         document,
         applied,
         warnings,
-    }))
+    })
 }
 
 pub(crate) async fn recover_pending_publication(state: &AppState) -> anyhow::Result<()> {
     let _runtime_guard = state.runtime_lock.lock().await;
+    recover_pending_publication_locked(state).await
+}
+
+async fn recover_pending_publication_locked(state: &AppState) -> anyhow::Result<()> {
     let Some(raw) =
         chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_PENDING).await?
     else {
@@ -2142,6 +2173,66 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn publish_recovers_a_stale_pending_marker_instead_of_500() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let (app, state, key) =
+            app_with_api_key(&["orchestration:read", "orchestration:publish"]).await;
+        let document = OrchestrationDocument {
+            version: ORCHESTRATION_VERSION,
+            nodes: vec![start_node(), direct_node(), end_node()],
+            edges: vec![FlowEdge::new("end-direct", "end", "direct")],
+            viewport: FlowViewport::default(),
+        };
+        let plan = PublishedOrchestrationPlan {
+            document: serde_json::to_string(&document).unwrap(),
+            groups: vec![],
+            routing: vec![],
+        };
+        chaos_store::publish_orchestration_v2(&state.pool, &plan)
+            .await
+            .unwrap();
+        let snapshot = chaos_store::snapshot_orchestration_publication(&state.pool)
+            .await
+            .unwrap();
+        // Publication interrupted after its commit: the pending marker is still
+        // there, so committing again collides on config_meta's primary key.
+        chaos_store::config_plane::publish_orchestration_v2_pending(&state.pool, &plan, &snapshot)
+            .await
+            .unwrap();
+
+        // Fail the apply fast without touching a host data plane.
+        state.mark_database_replaced();
+
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/orchestration/publish")
+                    .header("authorization", format!("Bearer {key}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&document).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "database_restart_required");
+        assert!(
+            chaos_store::get_meta(&state.pool, chaos_store::META_ORCHESTRATION_PENDING)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// A body that carries neither the graph nor a `document` envelope must be

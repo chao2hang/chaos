@@ -6,6 +6,10 @@ import type { Edge } from '@xyflow/svelte';
 let sessionRedirectPending = false;
 const SESSION_REDIRECT_KEY = 'chaos_force_session_redirect';
 const API_TIMEOUT_MS = 30_000;
+// Publishing/applying can wait on dae reload plus up to ~26s of dataplane
+// verification probes; the default 30s client timeout aborts just as the
+// server finishes and used to make the UI report failure for a successful apply.
+const LONG_REQUEST_TIMEOUT_MS = 120_000;
 
 export function markSessionRedirect(): void {
 	if (typeof sessionStorage === 'undefined') return;
@@ -62,7 +66,11 @@ export function setToken(token: string | null): void {
  * Attaches `Authorization: Bearer <localStorage.token>` when a token is present.
  * Sends `Accept-Language` from the active UI locale.
  */
-export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
+export async function api<T>(
+	path: string,
+	init: RequestInit = {},
+	timeoutMs = API_TIMEOUT_MS
+): Promise<T> {
 	const headers = new Headers(init.headers);
 
 	const method = (init.method ?? 'GET').toUpperCase();
@@ -81,7 +89,7 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
 	}
 
 	const controller = new AbortController();
-	const timeout = setTimeout(() => controller.abort(), API_TIMEOUT_MS);
+	const timeout = setTimeout(() => controller.abort(), timeoutMs);
 	const externalSignal = init.signal;
 	if (externalSignal) {
 		if (externalSignal.aborted) controller.abort();
@@ -756,7 +764,7 @@ export function updateGeositeData() {
 }
 
 export function applyRuntime() {
-	return api<ApplyResponse>('/api/v1/runtime/apply', { method: 'POST' });
+	return api<ApplyResponse>('/api/v1/runtime/apply', { method: 'POST' }, LONG_REQUEST_TIMEOUT_MS);
 }
 
 export function getOrchestration() {
@@ -778,10 +786,14 @@ export function validateOrchestration(document: OrchestrationDocument) {
 }
 
 export function publishOrchestration(document: OrchestrationDocument) {
-	return api<PublishOrchestrationResponse>('/api/v1/orchestration/publish', {
-		method: 'POST',
-		body: JSON.stringify(document)
-	});
+	return api<PublishOrchestrationResponse>(
+		'/api/v1/orchestration/publish',
+		{
+			method: 'POST',
+			body: JSON.stringify(document)
+		},
+		LONG_REQUEST_TIMEOUT_MS
+	);
 }
 
 export type RouteProbe = {
@@ -831,7 +843,11 @@ export function stopRuntime() {
 }
 
 export function reloadRuntime() {
-	return api<ApplyResponse>('/api/v1/runtime/reload', { method: 'POST' });
+	return api<ApplyResponse>(
+		'/api/v1/runtime/reload',
+		{ method: 'POST' },
+		LONG_REQUEST_TIMEOUT_MS
+	);
 }
 
 export function getLogs(lines = 100) {
