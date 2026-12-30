@@ -33,6 +33,26 @@ pub fn build_client(timeout: Duration, user_agent: &str) -> Option<reqwest::Clie
     }
 }
 
+/// Build a client that opens a fresh connection for every request.
+///
+/// Probes through a transparent proxy must not reuse keep-alive sockets: a
+/// connection established through an older dae generation can survive a reload
+/// and make a broken data plane look healthy.
+pub fn build_ephemeral_client(timeout: Duration, user_agent: &str) -> Option<reqwest::Client> {
+    match reqwest::Client::builder()
+        .timeout(timeout)
+        .user_agent(user_agent)
+        .pool_max_idle_per_host(0)
+        .build()
+    {
+        Ok(client) => Some(client),
+        Err(error) => {
+            tracing::error!(%error, "failed to build ephemeral http client");
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -43,5 +63,6 @@ mod tests {
         // the first request that needs it.
         assert!(build_client(Duration::from_secs(15), "chaos-api/test").is_some());
         assert!(build_client(Duration::from_secs(300), "chaos-self-update/test").is_some());
+        assert!(build_ephemeral_client(Duration::from_secs(4), "chaos-api/test").is_some());
     }
 }

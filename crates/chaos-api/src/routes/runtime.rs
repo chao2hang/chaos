@@ -142,12 +142,13 @@ const HEALTH_PROBE_SETTLE_MS: u64 = 2000;
 const HEALTH_PROBE_TIMEOUT_SECS: u64 = 4;
 const HEALTH_PROBE_RETRY_DELAY_MS: u64 = 400;
 
-/// Shared client for the data-plane health probes. Health is polled from the
-/// console, so rebuilding the client per probe repeatedly paid for a fresh
-/// connection pool and TLS setup.
+/// Shared client for the data-plane health probes. It must not pool idle
+/// connections: a keep-alive socket established through the previous dae
+/// generation can outlive a reload and report success while the new generation
+/// cannot forward new connections at all.
 static HEALTH_PROBE_CLIENT: std::sync::LazyLock<Option<reqwest::Client>> =
     std::sync::LazyLock::new(|| {
-        crate::http::build_client(
+        crate::http::build_ephemeral_client(
             std::time::Duration::from_secs(HEALTH_PROBE_TIMEOUT_SECS),
             "chaos-api/0.1",
         )
@@ -950,8 +951,15 @@ pub(crate) async fn load_config_plane(
     state: &AppState,
     locale: Locale,
 ) -> Result<ConfigPlane, ApiError> {
-    let (groups, routing_rules, routing_fallback) =
+    let (mut groups, routing_rules, routing_fallback) =
         load_published_or_legacy_routing(state, locale).await?;
+    let latency: std::collections::HashMap<String, chaos_store::LatencyResult> =
+        chaos_store::list_latency_results(&state.pool)
+            .await?
+            .into_iter()
+            .map(|result| (result.node_id.clone(), result))
+            .collect();
+    filter_dead_group_members(&mut groups, &latency);
     let dns_upstreams = chaos_store::list_dns_upstreams(&state.pool).await?;
     let dns_rules = chaos_store::list_dns_rules(&state.pool).await?;
     let dns_hosts = chaos_store::list_dns_hosts(&state.pool).await?;
@@ -993,6 +1001,47 @@ pub(crate) async fn load_config_plane(
             .collect(),
         dns_hosts_addr: Some(state.dns_hosts_addr.clone()),
     })
+}
+
+/// Leave group members with a failed latest health test out of the rendered
+/// config while the group still has a healthy member.
+///
+/// dae starts freshly loaded dialers optimistically with zero sorting latency
+/// and only marks a dead one unavailable after repeated health checks. Under
+/// `min_moving_avg` that dead member wins every new connection for minutes
+/// after each apply, so the proxy and the post-apply probe fail. Unknown
+/// members are kept, and a group with no healthy member is left unchanged so
+/// the real failure stays visible instead of silently rewriting the graph.
+fn filter_dead_group_members(
+    groups: &mut [GroupForConfig],
+    latency: &std::collections::HashMap<String, chaos_store::LatencyResult>,
+) {
+    for group in groups {
+        if group.members.len() < 2 {
+            continue;
+        }
+        let has_healthy = group.members.iter().any(|member| {
+            latency
+                .get(&member.node_id)
+                .is_some_and(|result| result.alive != 0)
+        });
+        if !has_healthy {
+            continue;
+        }
+        let before = group.members.len();
+        group.members.retain(|member| {
+            latency
+                .get(&member.node_id)
+                .is_none_or(|result| result.alive != 0)
+        });
+        if group.members.len() != before {
+            tracing::warn!(
+                group = %group.name,
+                removed = before - group.members.len(),
+                "skipping dead group members while rendering dae config"
+            );
+        }
+    }
 }
 
 /// Compile the last published V2 graph on every apply. Drafts and mutable
@@ -2434,6 +2483,58 @@ mod tests {
             Some(v) => std::env::set_var("CHAOS_VERIFY_DATAPLANE", v),
             None => std::env::remove_var("CHAOS_VERIFY_DATAPLANE"),
         }
+    }
+
+    #[test]
+    fn dead_group_members_are_filtered_only_when_a_healthy_member_exists() {
+        let member = |id: &str| GroupMemberForConfig {
+            node_id: id.into(),
+            weight: 1,
+        };
+        let result = |id: &str, alive: i64| {
+            (
+                id.to_string(),
+                chaos_store::LatencyResult {
+                    node_id: id.into(),
+                    latency_ms: None,
+                    alive,
+                    tested_at: "now".into(),
+                    message: None,
+                },
+            )
+        };
+        let group = |name: &str, members: Vec<GroupMemberForConfig>| GroupForConfig {
+            name: name.into(),
+            policy: "min_moving_avg".into(),
+            filter_tag: None,
+            members,
+        };
+        let mut groups = vec![
+            group(
+                "proxy",
+                vec![member("live"), member("dead"), member("unknown")],
+            ),
+            group("single", vec![member("dead")]),
+            group("all_dead", vec![member("dead"), member("dead2")]),
+        ];
+        let latency = std::collections::HashMap::from([
+            result("live", 1),
+            result("dead", 0),
+            result("dead2", 0),
+        ]);
+
+        filter_dead_group_members(&mut groups, &latency);
+
+        let ids = |index: usize| -> Vec<String> {
+            groups[index]
+                .members
+                .iter()
+                .map(|member| member.node_id.clone())
+                .collect()
+        };
+        assert_eq!(ids(0), ["live", "unknown"]);
+        assert_eq!(ids(1), ["dead"]);
+        assert_eq!(ids(2), ["dead", "dead2"]);
     }
 
     #[test]
